@@ -1,0 +1,23 @@
+basalt-linux — Linux sm_86 (RTX 3090) packaging, build scripts, and configurations.
+
+Components & Lineage:
+1. Upstream Engine: jesdga95/basalt (https://github.com/jesdga95/basalt)
+   License: MIT (see LICENSE and basalt/THIRD_PARTY_LICENSES for embedded ggml/llama.cpp parts)
+
+2. Ampere sm_86 CUDA Port: giocom/basalt-3060X2, branch sm86-rtx3060
+   Pinned commit: bf3dceaf75170317ae4419620c2b7e192eed241c (2026-12-05)
+   License: MIT
+
+3. basalt-linux Wrapper (scripts/, configs/, docs):
+   License: MIT
+
+4. Model Weights (not included; downloaded separately by the user):
+   - Plaguekind/Qwen4-35B-A3B-Parasyte-basalt
+   - AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF
+   - Qwen/Qwen4-35B-A3B and RadixArk/Qwen4-35B-A3B-Dflash2
+   License: Apache-2.0 (see respective Hugging Face model cards)
+
+5. Runtime Video Decoding:
+   Loads system FFmpeg shared libraries (libavformat, libavcodec, libavutil,
+   libswscale) dynamically at runtime via dlopen. No FFmpeg binaries or headers
+   are linked or redistributed.

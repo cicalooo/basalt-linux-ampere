@@ -1,0 +1,9 @@
+/basalt/
+/models/
+/test-media/
+*.basalt
+*.gguf
+.venv/
+build*/
+__pycache__/
+*.pyc

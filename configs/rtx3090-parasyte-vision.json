@@ -1,0 +1,23 @@
+{
+  "version": 2,
+  "models": [
+    {
+      "model": "../models/Qwen4-35B-A3B-Parasyte.basalt",
+      "alias": "qwen4-parasyte",
+      "gpu": "0",
+      "kv": "int8",
+      "max-context": 65536,
+      "vision": "dynamic",
+      "video-max-tokens": 12288
+    }
+  ],
+  "engine": {
+    "expert-cache": "auto",
+    "vram-reserve-mib": 700,
+    "ram-reserve-mib": 6144
+  },
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8080
+  }
+}

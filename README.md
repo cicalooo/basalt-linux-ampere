@@ -1,0 +1,196 @@
+# basalt-linux
+
+Native **Linux x64** [Basalt](https://github.com/jesdga95/basalt) build and configuration tuned for a single **NVIDIA GeForce RTX 3090 (GA102 · `sm_86` · 24 GB VRAM)** with **64 GB system RAM**, full **text, image, and video vision** support, and the uncensored **Qwen4-35B-A3B-Parasyte** pack.
+
+- **Engine port:** [`giocom/basalt-3060X2`](https://github.com/giocom/basalt-3060X2) branch `sm86-rtx3060` pinned at [`bf3dceaf`](https://github.com/giocom/basalt-3060X2/commit/bf3dceaf75170317ae4419620c2b7e192eed241c) (2026-12-05, `v0.6.2-602-ga362ba4c` upstream merge with Qwen4 PRs #1242/#1258 and image verify fixes).
+- **Models compiled (`BASALT_MODELS=all`):** `qwen4exp`, `deepseek41`, `qwen35`, `qwen35moe`, `hy4flash`, `inkling2`, `ernie55`, `gemma4`, `glm5next`.
+- **Target pack:** [`Plaguekind/Qwen4-35B-A3B-Parasyte-basalt`](https://huggingface.co/Plaguekind/Qwen4-35B-A3B-Parasyte-basalt) (`Qwen4-35B-A3B-Parasyte.basalt`, 43.14 GiB).
+
+---
+
+## 1. Target GPU & Host Architecture
+
+### NVIDIA GeForce RTX 3090 (`sm_86` / GA102)
+
+Upstream `jesdga95/basalt` targets Blackwell (`sm_120` / `sm_121`) exclusively in `cmake/target_arch.cmake`. The RTX 3090 is built on Ampere GA102 (`sm_86`) and has different Tensor Core, memory, and video-decode characteristics:
+
+| Subsystem | RTX 3090 (`sm_86`) Specification | Why It Matters for Basalt |
+|---|---|---|
+| **Architecture / Die** | Ampere / GA102 (Compute Capability `8.6`) | Requires Ampere-targeted CUDA/PTX (`BASALT_CUDA_CC=86`, `86-real`) |
+| **Streaming Multiprocessors** | 82 SMs · 10,496 FP32 CUDA cores | Drives custom dequant/attention/GDN kernels |
+| **Tensor Cores** | 328 × 3rd-Gen Tensor Cores | Hardware `mma.sync.aligned.m16n8k16` (FP16/BF16) and `m16n8k32` (INT8); **no hardware FP4 or FP8 Tensor Cores** |
+| **VRAM** | 24,576 MiB GDDR6X · 384-bit bus | **~936 GB/s** peak memory bandwidth — governs token generation throughput for active weights & KV |
+| **On-Chip Cache / SMEM** | 6 MiB L2 · 100 KiB L1/SMEM per SM (99 KiB max/block) | Sets shared-memory tiling bounds (no Hopper/Blackwell 228 KiB SMEM or TMEM) |
+| **Host Interconnect** | PCIe 4.0 ×16 (~31.5 GB/s theoretical) | Caps transfer speed for any cold MoE experts swapped from pinned host RAM |
+| **Video Hardware Decode** | 5th-Gen NVDEC | Hardware decode for H.264, HEVC, VP9, and AV1 (`*_cuvid`) alongside FFmpeg |
+| **Board Power** | 350 W TDP | Full-card sustained prefill + vision encoding headroom |
+
+### Reference Testing PC
+
+| Component | Host Specification |
+|---|---|
+| **GPU** | 1× NVIDIA GeForce RTX 3090 (24,576 MiB VRAM, `compute_cap` 8.6) |
+| **System RAM** | 64 GB DDR4 |
+| **CPU** | Intel Core i9-10850K (10C/20T, **AVX2 only — no AVX-512**) |
+| **OS / Driver** | Arch Linux · NVIDIA driver `620.73.04` |
+| **Toolchain** | CUDA `13.5.37` (`/opt/cuda/bin/nvcc`) · GCC `16.2.1` (default) · CMake + Ninja |
+| **Video Runtime** | System `ffmpeg 9.1` (`libavformat.so.63`, `h264_cuvid`, `hevc_cuvid`, `av1_cuvid`) |
+
+---
+
+## 2. How `sm_86` Executes Basalt Kernels vs. Blackwell (`sm_120`)
+
+Blackwell (`sm_120`) relies on hardware FP4/FP8 Tensor Cores, TMA async bulk tensor copies, and thread-block clusters. The `sm86-rtx3060` port replaces those paths for GA102 without changing the `.basalt` pack format:
+
+1. **Ampere Tensor Core MMA (`m16n8k16` FP16 / `m16n8k32` INT8):** Added across `src/prefill/fp8_gemm.cu`, `src/prefill/q8_gemm.cu`, `src/prefill/fp4_dense.cu`, and `src/prefill/moe_mxfp8.cu`.
+2. **NVFP4 Routed Experts via INT8 MMQ (`mmq_nvfp4`):** On `BASALT_CUDA_CC < 100`, prefill and grouped GEMMs route NVFP4 experts through native INT8 Tensor Core MMQ rather than software FP4 emulation, avoiding the ~7× slowdown of emulated FP4.
+3. **Host-Spilled Experts (AVX2):** Any routed experts that exceed VRAM stay in pinned 64 GB RAM and execute via Basalt's AVX2 CPU kernels on the i9-10850K (the binary builds both AVX2 and AVX-512 paths and dispatches at runtime; this host uses AVX2).
+
+---
+
+## 3. Model Pack & 24 GB VRAM / 64 GB RAM Memory Budget
+
+### Why `Qwen4-35B-A3B-Parasyte.basalt` (and Why Official `jesdga` Packs Are Refused)
+
+All section sizes below were read directly from each pack's 64 KiB `BASALTMF` v2 header via `scripts/check-pack.py`:
+
+| Section / Component | `Parasyte.basalt` (43.14 GiB) | Where It Lives on 24 GB VRAM / 64 GB RAM *(estimate)* |
+|---|---:|---|
+| `experts` (NVFP4 v6, 40×256 routed experts) | **16.875 GiB** | **GPU VRAM (`expert-cache: auto`)** — majority fits in 24 GB; any cold tail spills to pinned RAM |
+| `gguf` — `per_layer_token_embd` (PLE n-gram table) | **20.266 GiB** | **SSD + 64 GB OS Page Cache** — **never loaded into VRAM**; streamed on demand |
+| `gguf` — non-PLE Q8_0 (`output`, `token_embd`, `attn_*`, `ssm_out`, `shexp`) | **~2.926 GiB** | **GPU VRAM** |
+| `dense` + `dense.index` | **0.742 GiB** | **GPU VRAM** |
+| `hc8` (8-bit hyper-connections) | **0.360 GiB** | **GPU VRAM** *(required by `sm86-rtx3060@bf3dceaf`)* |
+| `dflash2` + `mtp/*` drafters | **0.736 + 0.332 GiB** | **GPU VRAM** (DFlash 2 is active by default on single-GPU runs) |
+| `vision/mmproj` + `vision/text_vocab` (BF16 Qwen3-VL) | **0.841 + 0.010 GiB** | **0 GiB idle VRAM** with `"vision": "dynamic"` (borrows expert-cache slots on demand) |
+| KV Cache (`kv: int8`, `max-context: 65536`) | ~0.6 GiB *(est.)* | **GPU VRAM** (10 QSA attention layers + 30 GDN recurrent states) |
+
+> **Compatibility Warning:** Newer upstream `jesdga/Qwen4-35B-A3B-Basalt` (`Qwen4-35B-A3B-NVFP4.basalt`, 32.02 GiB) removed `hc8` and switched to `hc_fp8`, `dense_i8`, and `head_i8`. Because `sm86-rtx3060@bf3dceaf` requires `hc8`, the official pack is refused at load. Always check unfamiliar packs first with `./scripts/check-pack.py`.
+
+### Uncensored Alternatives / Fallbacks
+
+1. **Parasyte Light (`--light`):** `Qwen4-35B-A3B-Parasyte-light.basalt` (43.02 GiB, same `hc8` + `dflash2` layout; per its model card, narrative/act axes are uncensored via LoRA graft while visual depiction remains partially guarded compared to the main Q8_0-sourced `Parasyte.basalt`).
+2. **Local GGUF Conversion (`--gguf`):** Download `AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF` (`AD-Q4_K_M`, 35.93 GiB + `mmproj-Qwen4-35B-A3B-BF16.gguf`, 0.84 GiB) and convert with `basalt/tools/convert/convert.py --compat-bf16`.
+
+---
+
+## 4. Full Image & Video Vision on RTX 3090
+
+- **Dynamic Vision (`"vision": "dynamic"`):** Borrows the tail slots of the VRAM expert cache while encoding an image or video, then refills them immediately — **bitwise-identical embeddings** to dedicated sidecar mode with **zero idle VRAM penalty**.
+- **Image Limits:** `qwen4exp` encodes 64 to **16,384 merged tokens** per image.
+- **Video Support:** Supported natively by **`qwen4exp`** (Qwen4-35B-A3B, Qwen3.8-Flash-Next) and **`qwen35`** (Qwen3.8-27B). Other compiled architectures (`gemma4`, `inkling2`, `hy4flash`, `deepseek41`, `ernie55`, `glm5next`) support image or text only.
+  - Default sampling: **2 fps**, 4 to 768 frames paired into groups with timestamps.
+  - Default token budget: **`video-max-tokens: 12288`** (configured in `configs/rtx3090-parasyte-vision.json`; scalable up to 262,144 within context).
+- **Runtime FFmpeg + RTX 3090 NVDEC:** Basalt `dlopen`s `libavformat`, `libavcodec`, `libavutil`, and `libswscale` (FFmpeg 6, 7, 8, or 9) at startup — no FFmpeg libraries are bundled. On this Arch host, FFmpeg 9.1 (`libavformat.so.63`) and GA102 NVDEC (`h264_cuvid`, `hevc_cuvid`, `av1_cuvid`) are available; if a text reply is concurrently running during video ingest, Basalt transparently falls back to CPU FFmpeg decode.
+
+### Example OpenAI-Compatible Requests
+
+**Image (`image_url`):**
+```bash
+curl -s http://127.0.0.1:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "qwen4-parasyte",
+    "messages": [{
+      "role": "user",
+      "content": [
+        {"type": "text", "text": "Describe this image."},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,<BASE64_PNG>"}}
+      ]
+    }]
+  }'
+```
+
+**Video (`video_url`, supports `fps` and `max_frames` per part):**
+```bash
+curl -s http://127.0.0.1:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "qwen4-parasyte",
+    "messages": [{
+      "role": "user",
+      "content": [
+        {"type": "text", "text": "Summarize what happens in chronological order."},
+        {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,<BASE64_MP4>"}}
+      ]
+    }]
+  }'
+```
+
+---
+
+## 5. Build & Quick Start
+
+```bash
+cd /home/user/Projects/basalt-linux
+
+# 1. Fetch pinned sm_86 port (giocom/basalt-3060X2 @ bf3dceaf)
+./scripts/fetch-source.sh
+
+# 2. Build sm_86 binaries (basalt, basalt-bench, basalt-probe, basalt-vision)
+./scripts/build.sh
+
+# 3. Create Python runtime environment in basalt/.venv
+./scripts/setup-venv.sh
+
+# 4. Download Qwen4-35B-A3B-Parasyte.basalt (43.14 GiB) + verify SHA-256 & header
+./scripts/get-model.sh
+
+# 5. Serve on RTX 3090 (24 GB VRAM / 64 GB RAM config)
+./basalt/bin/basalt serve --config configs/rtx3090-parasyte-vision.json
+```
+
+> **Note:** `basalt_ship_to_bin` writes the executables to `basalt/bin/` (not `basalt/build-sm86/bin/`), because `basalt serve` resolves `serve/`, `data/profiles/`, and `.venv/` relative to the parent directory of `bin/`.
+
+---
+
+## 6. Verification & Manual Post-Build Testing
+
+### Build-Time Checks (Completed Without Model Execution)
+
+| Check | Result | Notes |
+|---|---|---|
+| `./scripts/build.sh` (`MODELS=all`, GCC 16.2.1, CUDA 13.5.37) | **PASS** | `basalt`, `basalt-bench`, `basalt-probe`, `basalt-vision` built cleanly (`v0.6.2`). GPU parity target `narrow_bf16_parity` is excluded from default targets because it uses `sm_90+` `mul.rn.bf16x2` PTX. |
+| `cuobjdump --list-elf basalt/bin/basalt` | **PASS** | `157` `sm_86` ELFs, `0` `sm_120` ELFs. |
+| `ldd basalt/bin/basalt basalt/bin/basalt-vision` | **PASS** | Zero missing shared libraries. |
+| `ctest -L cpu -V -R 'ffmpeg\|video\|vision\|mrope'` | **PASS (11/11)** | Includes `ffmpeg_load_test` (`FFmpeg 9`, `libavformat.so.63`), `ffmpeg_abi_test` (`libavformat 63`), `video_test`, and `mrope_positions_test`. |
+| `ctest -L cpu -E '^gpu_select_test$'` | **PASS (143/143)** | `inkling2_tokenizer_test` skipped (no external tokenizer dir). `gpu_select_test` fails on `sm_86` only because its synthetic fixture hardcodes major `12` (`sm_126`), which `choose_gpus` rejects on an `sm_86` build. |
+| `serve/tests` (`unittest discover`) | **PASS (1880 tests)** | 1880 ran, 18 skipped, 0 failures. |
+| Config & flag check (`serve.config` + `--list-flags`) | **PASS** | `configs/rtx3090-parasyte-vision.json` resolves cleanly and all engine flags match `basalt --list-flags`. |
+| `./scripts/check-pack.py` (64 KiB header probe) | **PASS** | `Parasyte.basalt` & `Parasyte-light.basalt` -> `COMPATIBLE`; official `jesdga` NVFP4 -> `INCOMPATIBLE` (exit 1). |
+
+### Manual GPU Smoke Test on RTX 3090 (User-Run)
+
+After running `./scripts/get-model.sh`, run the end-to-end GPU smoke test on the RTX 3090:
+
+```bash
+./scripts/smoke-test.sh
+```
+
+`smoke-test.sh` generates a synthetic `red.png` and `red-then-blue.mp4` via `ffmpeg`, starts `basalt serve --config configs/rtx3090-parasyte-vision.json`, verifies `video  on` and `["text", "image", "video"]` modalities on `/v1/models`, prints VRAM/RAM expert placement from `test-media/serve.log`, and sends text, image, and video completion requests.
+
+For throughput benchmarking after confirming smoke pass:
+```bash
+./basalt/bin/basalt-bench --model models/Qwen4-35B-A3B-Parasyte.basalt --kv int8 --max-context 65536
+```
+
+---
+
+## 7. Troubleshooting (24 GB VRAM / 64 GB RAM)
+
+- **Host compiler error with `nvcc`:** Override GCC 16 with GCC 13:
+  `CC_HOST=/usr/bin/gcc-13 CXX_HOST=/usr/bin/g++-13 ./scripts/build.sh`
+- **VRAM pressure when sharing RTX 3090 with a desktop display:**
+  Increase `"vram-reserve-mib"` in `configs/rtx3090-parasyte-vision.json` from `700` to `1200`, lower `"max-context"` to `32768`, or pass `--drafter mtp` (uses ~0.33 GiB vs ~0.74 GiB for `dflash2`).
+- **`video  off` in startup logs:**
+  Verify `ldconfig -p | rg libavformat` shows `libavformat.so.60`–`63` (`ffmpeg` package on Arch Linux).
+- **Refused `.basalt` pack at load:**
+  Run `./scripts/check-pack.py <file-or-url>` to verify the pack includes `hc8` rather than upstream `hc_fp8`/`dense_i8`.
+
+---
+
+## 8. License & Credits
+
+- **Engine & `basalt-linux` wrapper:** MIT License ([LICENSE](LICENSE), [NOTICE](NOTICE)).
+- **Credits:** [`jesdga95/basalt`](https://github.com/jesdga95/basalt), [`giocom/basalt-3060X2`](https://github.com/giocom/basalt-3060X2) (`sm86-rtx3060`), [`Plaguekind/Qwen4-35B-A3B-Parasyte-basalt`](https://huggingface.co/Plaguekind/Qwen4-35B-A3B-Parasyte-basalt), `AtomicChat`, `Qwen`, and `RadixArk`.
+- **Model weights:** Apache-2.0 (not included; downloaded separately via `scripts/get-model.sh`).
