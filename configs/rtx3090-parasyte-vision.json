@@ -7,6 +7,7 @@
       "gpu": "0",
       "kv": "int8",
       "max-context": 65536,
+      "max-running": 2,
       "vision": "dynamic",
       "video-max-tokens": 12288
     }

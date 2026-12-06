@@ -63,7 +63,9 @@ All section sizes below were read directly from each pack's 64 KiB `BASALTMF` v2
 | `hc8` (8-bit hyper-connections) | **0.360 GiB** | **GPU VRAM** *(required by `sm86-rtx3060@bf3dceaf`)* |
 | `dflash2` + `mtp/*` drafters | **0.736 + 0.332 GiB** | **GPU VRAM** (DFlash 2 is active by default on single-GPU runs) |
 | `vision/mmproj` + `vision/text_vocab` (BF16 Qwen3-VL) | **0.841 + 0.010 GiB** | **0 GiB idle VRAM** with `"vision": "dynamic"` (borrows expert-cache slots on demand) |
-| KV Cache (`kv: int8`, `max-context: 65536`) | ~0.6 GiB *(est.)* | **GPU VRAM** (10 QSA attention layers + 30 GDN recurrent states) |
+| KV Cache (`kv: int8`, `max-context: 65536`, `max-running: 2`) | **4.0 GiB elastic KV** (with 2 batch slots instead of 64) | **GPU VRAM** (10 QSA attention layers + 30 GDN recurrent states) |
+
+> **Single-3090 `max-running` Tuning:** By default, Basalt allocates 64 concurrent batch slot sessions, which reserves **3.9 GiB** of `CUDA0` VRAM (observed during initial smoke testing: `cuda0=5.9 GiB`, `ram=13.8 GiB`, leaving `2,190` expert cache slots / `3.6 GiB` instead of `4,570`). `configs/rtx3090-parasyte-vision.json` sets `"max-running": 2` so ~3.8 GiB is reclaimed directly for the VRAM expert cache (`~4,500` slots) while still supporting 2 concurrent requests.
 
 > **Compatibility Warning:** Newer upstream `jesdga/Qwen4-35B-A3B-Basalt` (`Qwen4-35B-A3B-NVFP4.basalt`, 32.02 GiB) removed `hc8` and switched to `hc_fp8`, `dense_i8`, and `head_i8`. Because `sm86-rtx3060@bf3dceaf` requires `hc8`, the official pack is refused at load. Always check unfamiliar packs first with `./scripts/check-pack.py`.
 
@@ -159,7 +161,17 @@ cd /home/user/Projects/basalt-linux
 | Config & flag check (`serve.config` + `--list-flags`) | **PASS** | `configs/rtx3090-parasyte-vision.json` resolves cleanly and all engine flags match `basalt --list-flags`. |
 | `./scripts/check-pack.py` (64 KiB header probe) | **PASS** | `Parasyte.basalt` & `Parasyte-light.basalt` -> `COMPATIBLE`; official `jesdga` NVFP4 -> `INCOMPATIBLE` (exit 1). |
 
-### Manual GPU Smoke Test on RTX 3090 (User-Run)
+### Measured RTX 3090 Smoke Test Results
+
+Verified on the target **RTX 3090 (24 GB VRAM) + 64 GB RAM** host with `Qwen4-35B-A3B-Parasyte.basalt` (SHA-256 verified, pre-`max-running: 2` tuning at default 64 slots):
+
+- **Model load:** `19.7 GiB` loaded in `28.7s` (`cuda0=5.9 GiB`, `ram=13.8 GiB`, `kv 4.0/55.4 GiB cuda0 elastic`)
+- **Vision & video runtime:** `images=on`, `video on, FFmpeg 9 (libavformat 63.16.100) from /usr/lib/libavformat.so.63`, `/v1/models` exposed `["text", "image", "video"]`
+- **Text check (`28` prompt tokens -> `14` generated):** **PASS** (`OK`) — engine decode **`58.2 tok/s`** (`acc=54%`, `dl=2.3`, `ttft=0.3s`, `hit=49.0%`)
+- **Image check (`99` prompt tokens -> `25` generated, `red.png`):** **PASS** (`Red`) — engine decode **`62.6 tok/s`** (`acc=68%`, `dl=2.1`, `ttft=0.9s`, `hit=59.5%`)
+- **Video check (`1,403` prompt tokens -> `112` generated, `red-then-blue.mp4`):** **PASS** (`red` then `blue`, `0.0s–2.4s` solid red, `3.5s–5.7s` solid blue) — prefill **`506 tok/s`**, engine decode **`93.8 tok/s`** (`acc=95%`, `dl=3.3`, `ttft=2.8s`, `hit=67.3%`)
+
+### Re-running the Smoke Test or Benchmarks on RTX 3090
 
 After running `./scripts/get-model.sh`, run the end-to-end GPU smoke test on the RTX 3090:
 
@@ -169,9 +181,9 @@ After running `./scripts/get-model.sh`, run the end-to-end GPU smoke test on the
 
 `smoke-test.sh` generates a synthetic `red.png` and `red-then-blue.mp4` via `ffmpeg`, starts `basalt serve --config configs/rtx3090-parasyte-vision.json`, verifies `video  on` and `["text", "image", "video"]` modalities on `/v1/models`, prints VRAM/RAM expert placement from `test-media/serve.log`, and sends text, image, and video completion requests.
 
-For throughput benchmarking after confirming smoke pass:
+For throughput benchmarking:
 ```bash
-./basalt/bin/basalt-bench --model models/Qwen4-35B-A3B-Parasyte.basalt --kv int8 --max-context 65536
+./basalt/bin/basalt-bench --model models/Qwen4-35B-A3B-Parasyte.basalt --kv int8 --max-context 65536 --max-running 2
 ```
 
 ---
