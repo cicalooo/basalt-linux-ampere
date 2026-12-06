@@ -181,7 +181,22 @@ After running `./scripts/get-model.sh`, run the end-to-end GPU smoke test on the
 
 `smoke-test.sh` generates a synthetic `red.png` and `red-then-blue.mp4` via `ffmpeg`, starts `basalt serve --config configs/rtx3090-parasyte-vision.json`, verifies `video  on` and `["text", "image", "video"]` modalities on `/v1/models`, prints VRAM/RAM expert placement from `test-media/serve.log`, and sends text, image, and video completion requests.
 
-For throughput benchmarking:
+For token-speed benchmarking across **text, image, and video** (measuring true engine prefill/decode `tok/s`, draft acceptance, and cache hit rates):
+```bash
+# Default DFlash 2 run (auto-starts basalt serve if not already running)
+./scripts/bench-speed.sh
+
+# Compare MTP drafter vs. DFlash 2
+./scripts/bench-speed.sh --drafter mtp --spec 4 --runs 2
+
+# Relaxed drafting (lossy speedup at temperature > 0)
+./scripts/bench-speed.sh --temperature 0.7 --relaxed-drafting 0.15 --only text,video
+
+# Custom image/video files
+./scripts/bench-speed.sh --only image,video --image /path/to/img.jpg --video /path/to/clip.mp4
+```
+
+For raw engine micro-benchmarks (`basalt-bench`):
 ```bash
 ./basalt/bin/basalt-bench --model models/Qwen4-35B-A3B-Parasyte.basalt --kv int8 --max-context 65536 --max-running 2
 ```
