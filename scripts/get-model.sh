@@ -35,6 +35,12 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+if [ -x "$ROOT/bin/basalt" ]; then
+  BASALT_BIN="$ROOT/bin/basalt"
+else
+  BASALT_BIN="$ROOT/basalt/bin/basalt"
+fi
+
 if [ "$MODE" = "gguf" ]; then
   cat <<EOF
 # Fallback: Convert AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF (AD-Q4_K_M + BF16 mmproj)
@@ -51,7 +57,7 @@ hf download AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF \\
   --out "$MODELS_DIR/Qwen4-35B-A3B-Uncensored-AD-Q4_K_M.basalt" --force
 
 # Serve with:
-"$ROOT/basalt/bin/basalt" serve --config "$ROOT/configs/rtx3090-parasyte-vision.json" \\
+"$BASALT_BIN" serve --config "$ROOT/configs/rtx3090-parasyte-vision.json" \\
   --model "$MODELS_DIR/Qwen4-35B-A3B-Uncensored-AD-Q4_K_M.basalt"
 EOF
   exit 0
@@ -85,5 +91,5 @@ python3 "$ROOT/scripts/check-pack.py" "$DEST"
 if [ "$MODE" = "light" ]; then
   echo ""
   echo "To serve the light pack with the 3090 config, pass:"
-  echo "  $ROOT/basalt/bin/basalt serve $DEST --gpu 0 --kv int8 --max-context 65536 --vision dynamic --video-max-tokens 12288 --expert-cache auto --vram-reserve-mib 700 --ram-reserve-mib 6144"
+  echo "  $BASALT_BIN serve $DEST --gpu 0 --kv int8 --max-context 65536 --max-running 2 --vision dynamic --video-max-tokens 12288 --expert-cache auto --vram-reserve-mib 700 --ram-reserve-mib 6144"
 fi

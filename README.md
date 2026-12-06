@@ -6,6 +6,26 @@ Native **Linux x64** [Basalt](https://github.com/jesdga95/basalt) build and conf
 - **Models compiled (`BASALT_MODELS=all`):** `qwen4exp`, `deepseek41`, `qwen35`, `qwen35moe`, `hy4flash`, `inkling2`, `ernie55`, `gemma4`, `glm5next`.
 - **Target pack:** [`Plaguekind/Qwen4-35B-A3B-Parasyte-basalt`](https://huggingface.co/Plaguekind/Qwen4-35B-A3B-Parasyte-basalt) (`Qwen4-35B-A3B-Parasyte.basalt`, 43.14 GiB).
 
+## Prebuilt Install (RTX 3090 `sm_86`)
+
+Prebuilt Linux x64 binaries (`basalt`, `basalt-bench`, `basalt-probe`, `basalt-vision`), the Python server, expert profiles, configs, and helper scripts are published on [GitHub Releases](https://github.com/cicalooo/basalt-linux/releases):
+
+```bash
+curl -fsSL https://github.com/cicalooo/basalt-linux/releases/latest/download/install.sh | bash
+```
+
+Default install root is `/opt/basalt` (creates `.venv` automatically). Override with `--prefix`:
+
+```bash
+curl -fsSL https://github.com/cicalooo/basalt-linux/releases/latest/download/install.sh | bash -s -- --prefix "$HOME/.local/basalt"
+```
+
+### Runtime Requirements for Prebuilt Binaries
+
+- **GPU / Driver:** NVIDIA RTX 3090 (`sm_86`, 24 GB VRAM), CUDA **13** driver (580+, tested on `620.73.04`). Blackwell (`sm_120`/`sm_121`) requires upstream [`jesdga95/basalt`](https://github.com/jesdga95/basalt).
+- **Shared libraries:** `libcudart.so.13`, `libcublas.so.13`, `libcublasLt.so.13` (CUDA 13 toolkit/runtime), and **glibc 2.44+** (compiled on Arch Linux with CUDA `13.5.37` and GCC `16.2.1`; on older distros, build from source below).
+- **Python & Video:** Python 3.12+ (for `basalt serve`), and system FFmpeg 6–9 shared libraries (`libavformat`, `libavcodec`, `libavutil`, `libswscale`) loaded dynamically at runtime via `dlopen`.
+
 ---
 
 ## 1. Target GPU & Host Architecture
@@ -218,6 +238,6 @@ For raw engine micro-benchmarks (`basalt-bench`):
 
 ## 8. License & Credits
 
-- **Engine & `basalt-linux` wrapper:** MIT License ([LICENSE](LICENSE), [NOTICE](NOTICE)).
+- **Engine & `basalt-linux` wrapper:** MIT License ([LICENSE](LICENSE), [NOTICE](NOTICE), [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES)).
 - **Credits:** [`jesdga95/basalt`](https://github.com/jesdga95/basalt), [`giocom/basalt-3060X2`](https://github.com/giocom/basalt-3060X2) (`sm86-rtx3060`), [`Plaguekind/Qwen4-35B-A3B-Parasyte-basalt`](https://huggingface.co/Plaguekind/Qwen4-35B-A3B-Parasyte-basalt), `AtomicChat`, `Qwen`, and `RadixArk`.
 - **Model weights:** Apache-2.0 (not included; downloaded separately via `scripts/get-model.sh`).

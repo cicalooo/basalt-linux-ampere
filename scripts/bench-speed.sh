@@ -3,7 +3,11 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BASALT_BIN="$ROOT/basalt/bin/basalt"
+if [ -x "$ROOT/bin/basalt" ]; then
+  BASALT_BIN="$ROOT/bin/basalt"
+else
+  BASALT_BIN="$ROOT/basalt/bin/basalt"
+fi
 CONFIG="${CONFIG:-$ROOT/configs/rtx3090-parasyte-vision.json}"
 URL="${URL:-http://127.0.0.1:8080}"
 MAX_TOKENS=256

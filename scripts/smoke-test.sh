@@ -3,7 +3,11 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BASALT_BIN="$ROOT/basalt/bin/basalt"
+if [ -x "$ROOT/bin/basalt" ]; then
+  BASALT_BIN="$ROOT/bin/basalt"
+else
+  BASALT_BIN="$ROOT/basalt/bin/basalt"
+fi
 CONFIG="${CONFIG:-$ROOT/configs/rtx3090-parasyte-vision.json}"
 MODEL_PATH="${MODEL_PATH:-$ROOT/models/Qwen4-35B-A3B-Parasyte.basalt}"
 MEDIA_DIR="$ROOT/test-media"
