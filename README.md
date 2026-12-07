@@ -1,4 +1,4 @@
-# basalt-linux
+# basalt-linux-ampere
 
 Native **Linux x64** [Basalt](https://github.com/jesdga95/basalt) build and configuration tuned for a single **NVIDIA GeForce RTX 3090 (GA102 · `sm_86` · 24 GB VRAM)** with **64 GB system RAM**, full **text, image, and video vision** support, and the uncensored **Qwen4-35B-A3B-Parasyte** pack.
 
