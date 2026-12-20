@@ -1,0 +1,162 @@
+From 74ca90d0718e0d2b920859508663f9cd33f96327 Mon Sep 17 00:00:00 2001
+From: cicalooo <153059103+cicalooo@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 19:29:10 +1100
+Subject: [PATCH 2/2] museglimmer: prompt attention runs on sm_86
+
+launch() encoded tensor maps for every card, which the driver refuses below
+compute capability 9.0, so any prompt over 16 rows failed with "a cache's
+tensor map failed". Encode them only in builds that use them.
+
+The sm_86 loader of int8, E4M3 and NVFP4 caches added the row twice to a
+cell's address. Read the cell the tensor copy would, and fence the reads
+after each stage flag.
+
+attn_parity covers the int8 cache, its ring wrapped and global. Checked on
+an RTX 3090: attn, glue and nvfp4 kv parity, fp4_dense and the forward test
+pass.
+---
+ src/models/museglimmer/kernels/attn_prompt.cu |  7 +++-
+ tests/models/museglimmer/attn_parity.cpp      | 42 ++++++++++++++++---
+ 2 files changed, 42 insertions(+), 7 deletions(-)
+
+diff --git a/src/models/museglimmer/kernels/attn_prompt.cu b/src/models/museglimmer/kernels/attn_prompt.cu
+index fc34bfc17..3a8d8e794 100644
+--- a/src/models/museglimmer/kernels/attn_prompt.cu
++++ b/src/models/museglimmer/kernels/attn_prompt.cu
+@@ -94,6 +94,7 @@ __device__ __forceinline__ void tma2(void* dst, const void* map, int c0, int c1,
+ __device__ __forceinline__ void flag_wait_ge(const int* p, int gen) {
+     while (*reinterpret_cast<const volatile int*>(p) < gen) {
+     }
++    __threadfence_block();   // the tile's reads stay after the flag's
+ }
+ __device__ __forceinline__ void flag_set(int* p, int gen) {
+     __threadfence_block();
+@@ -249,7 +250,7 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
+                     const int row = idx / (C::kRowB / 16), piece = idx % (C::kRowB / 16);
+                     uint4 v = make_uint4(0, 0, 0, 0);
+                     if (c0 + row < cells_cap)
+-                        v = *reinterpret_cast<const uint4*>(base + (int64_t) (c0 + row) * cs + (size_t) h * C::kRowB + (size_t) row * C::kRowB + piece * 16);
++                        v = *reinterpret_cast<const uint4*>(base + (int64_t) (c0 + row) * cs + (size_t) h * C::kRowB + piece * 16);
+                     *reinterpret_cast<uint4*>(raw + part * kKeys * C::kRowB + row * C::kRowB + piece * 16) = v;
+                 }
+                 if constexpr (KF == (int) KvType::I8 || KF == (int) KvType::N4) {
+@@ -475,6 +476,7 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
+     }
+ }
+ 
++#if BASALT_CUDA_CC >= 90   // tensor maps: the sm_86 kernel reads the cache through SegKv, and its driver refuses to encode one
+ using EncodeFn = CUresult (*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*, const cuuint64_t*, const cuuint64_t*,
+                               const cuuint32_t*, const cuuint32_t*, CUtensorMapInterleave, CUtensorMapSwizzle,
+                               CUtensorMapL2promotion, CUtensorMapFloatOOBfill);
+@@ -505,6 +507,7 @@ MapArg encode(CUtensorMapDataType type, int rank, const void* base, const cuuint
+     std::memcpy(&d, &m, sizeof d);
+     return d;
+ }
++#endif
+ 
+ // The blocks of a chunk: full ones while they fill whole waves of the card's SMs (one block an SM), then the remaining
+ // positions in at most one wave of smaller blocks, so the last wave's positions spread over every SM (a consumer alone on
+@@ -532,6 +535,7 @@ void launch(PromptArgs a, int rows, int G, cudaStream_t st) {
+     if (kv.vcs == 0) kv.vcs = cb;
+     if (a.sh.window > 0 && kv.cap % kKeys != 0)
+         throw std::runtime_error("museglimmer attn_prompt: a ring of part tiles (ring_cells)");
++#if BASALT_CUDA_CC >= 90
+     // the cells a key may sit in: to the chunk's end (cells after it are not written yet)
+     const cuuint64_t cells = (cuuint64_t) std::min<int64_t>(kv.cap, a.pos0 + rows), nkv = (cuuint64_t) a.sh.n_kv;
+     if constexpr (C::kDirect) {
+@@ -556,6 +560,7 @@ void launch(PromptArgs a, int rows, int G, cudaStream_t st) {
+             a.vsmap = encode(u8, 2, static_cast<const uint8_t*>(kv.v) + at, sdim, vss, sbox, CU_TENSOR_MAP_SWIZZLE_NONE);
+         }
+     }
++#endif
+     const dim3 grid((unsigned) shape(a, rows, G));
+     const auto kernel = attn_prompt_kernel<KF, kKeys, kStages, kRawStages>;
+     cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) C::smem());
+diff --git a/tests/models/museglimmer/attn_parity.cpp b/tests/models/museglimmer/attn_parity.cpp
+index 8e5f88cd9..62da15feb 100644
+--- a/tests/models/museglimmer/attn_parity.cpp
++++ b/tests/models/museglimmer/attn_parity.cpp
+@@ -1,6 +1,7 @@
+ // tests/models/museglimmer/attn_parity.cpp - the prompt attention against a CPU reference in double over the same fp16
+ // queries, keys and values: 32 query heads over 2 key/value heads of 128, a sliding-window layer (window 2048, its ring
+-// of 4128 cells) and a global one, rows that start past the window, the output times sigmoid of the gate. Exits 77
++// of 4128 cells) and a global one, rows that start past the window, the output times sigmoid of the gate, from an fp16
++// and an int8 cache (the reference takes the decoded codes). Exits 77
+ // without a GPU. Cases follow PierpaoloPernici's community port.
+ #include "basalt/models/museglimmer/kernels.hpp"
+ 
+@@ -34,8 +35,24 @@ void ck(cudaError_t e) {
+ 
+ double fp16(float x) { return (double) __half2float(__float2half_rn(x)); }
+ 
++// A cell of an int8 cache: KV * HD codes, then an fp16 scale per kKvGroup channels. `x` becomes what the codes decode to.
++void int8_cell(float* x, int n, uint8_t* cell) {
++    for (int g = 0; g < n / mg::kKvGroup; ++g) {
++        float* v = x + g * mg::kKvGroup;
++        float top = 0.f;
++        for (int i = 0; i < mg::kKvGroup; ++i) top = std::max(top, std::fabs(v[i]));
++        const __half scale = __float2half_rn(top / 127.f);
++        std::memcpy(cell + n + g * 2, &scale, 2);
++        for (int i = 0; i < mg::kKvGroup; ++i) {
++            const float c = std::min(127.f, std::max(-127.f, std::nearbyint(v[i] / __half2float(scale))));
++            cell[g * mg::kKvGroup + i] = (uint8_t) (int8_t) c;
++            v[i] = c * __half2float(scale);
++        }
++    }
++}
++
+ // One layer: `rows` positions from pos0 over keys [max(0, p - window + 1), p] (window 0: [0, p]), a cache of `cap` cells.
+-void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, double q_std) {
++void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, double q_std, bool int8 = false) {
+     constexpr int H = 32, KV = 2, HD = mg::kHeadDim, G = H / KV;
+     const int64_t keys = pos0 + rows;
+     std::mt19937 rng(1234 + window);
+@@ -51,21 +68,31 @@ void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, doub
+             kc[(size_t) ((p % cap) * KV * HD + i)] = __float2half_rn(kf[(size_t) (p * KV * HD + i)]);
+             vc[(size_t) ((p % cap) * KV * HD + i)] = __float2half_rn(vf[(size_t) (p * KV * HD + i)]);
+         }
++    const size_t cb = (size_t) mg::kv_cell_bytes(mg::KvType::I8, KV, HD);
++    std::vector<uint8_t> k8(int8 ? (size_t) cap * cb : 0), v8(k8.size());
++    if (int8)
++        for (int64_t p = std::max<int64_t>(0, keys - cap); p < keys; ++p) {
++            int8_cell(&kf[(size_t) (p * KV * HD)], KV * HD, &k8[(size_t) (p % cap) * cb]);
++            int8_cell(&vf[(size_t) (p * KV * HD)], KV * HD, &v8[(size_t) (p % cap) * cb]);
++        }
++    const void *hk = int8 ? (const void*) k8.data() : kc.data(), *hv = int8 ? (const void*) v8.data() : vc.data();
++    const size_t kv_bytes = int8 ? k8.size() : kc.size() * 2;
+     float *dq, *dg, *dout;
+     void *dk, *dv;
+     ck(cudaMalloc(&dq, q.size() * 4));
+     ck(cudaMalloc(&dg, gate.size() * 4));
+     ck(cudaMalloc(&dout, q.size() * 4));
+-    ck(cudaMalloc(&dk, kc.size() * 2));
+-    ck(cudaMalloc(&dv, vc.size() * 2));
++    ck(cudaMalloc(&dk, kv_bytes));
++    ck(cudaMalloc(&dv, kv_bytes));
+     ck(cudaMemcpy(dq, q.data(), q.size() * 4, cudaMemcpyHostToDevice));
+     ck(cudaMemcpy(dg, gate.data(), gate.size() * 4, cudaMemcpyHostToDevice));
+-    ck(cudaMemcpy(dk, kc.data(), kc.size() * 2, cudaMemcpyHostToDevice));
+-    ck(cudaMemcpy(dv, vc.data(), vc.size() * 2, cudaMemcpyHostToDevice));
++    ck(cudaMemcpy(dk, hk, kv_bytes, cudaMemcpyHostToDevice));
++    ck(cudaMemcpy(dv, hv, kv_bytes, cudaMemcpyHostToDevice));
+     mg::AttnPrompt a;
+     a.q = dq, a.pos0 = pos0, a.gate = dg, a.ld_gate = (int64_t) H * HD, a.out = dout;
+     a.sh.n_head = H, a.sh.n_kv = KV, a.sh.rot = 0, a.sh.window = window;
+     a.kv.k = dk, a.kv.v = dv, a.kv.cap = cap;
++    a.kv_type = int8 ? mg::KvType::I8 : mg::KvType::F16;
+     mg::attn_prompt(a, rows, nullptr);
+     ck(cudaDeviceSynchronize());
+     std::vector<float> out(q.size()), again(q.size());
+@@ -121,6 +148,9 @@ int main() {
+     run("sliding window 2048, ring of 4128, rows 3000..3299", 2048, 4128, 3000, 300, 0.25);
+     run("global, rows 2048..2347 over every key", 0, 2048 + 300, 2048, 300, 0.25);
+     run("global, sharp scores, rows 0..199", 0, 200, 0, 200, 0.6);
++    run("int8, sliding window 2048, ring of 4128, rows 3000..3299", 2048, 4128, 3000, 300, 0.25, true);
++    run("int8, ring wrapped, rows 9000..9299", 2048, 4128, 9000, 300, 0.25, true);
++    run("int8, global, rows 2048..2347 over every key", 0, 2048 + 300, 2048, 300, 0.25, true);
+     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
+     return g_failures ? 1 : 0;
+ }
+-- 
+2.56.1
+
