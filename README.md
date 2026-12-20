@@ -3,12 +3,13 @@
 Native **Linux x64** [Basalt](https://github.com/jesdga95/basalt) build and configuration tuned for a single **NVIDIA GeForce RTX 3090 (GA102 · `sm_86` · 24 GB VRAM)** with **64 GB system RAM**, full **text, image, and video vision** support, and the uncensored **Qwen4-35B-A3B-Parasyte** pack.
 
 - **Engine port:** upstream [`jesdga95/basalt`](https://github.com/jesdga95/basalt) `v0.10.0` grafted onto the Ampere fork [`giocom/basalt-3060X2`](https://github.com/giocom/basalt-3060X2) `sm86` line (Mistral 5 base `027c7aa0`), pinned at local commit `e1e10a38e` on branch `sm86-glimmer-rtx3090` (not yet pushed to the fork — no push rights; the prebuilt artifact below is built from it). Includes Muse Glimmer 1.5 (`museglimmer`) with its prompt attention ported from TMA/mbarrier to manual `sm_86` tile staging.
+- **Muse Glimmer 1.5 video:** needs engine commit `9bf637141` ([patch](patches/sm86-glimmer-rtx3090/0001-serve-let-Muse-Glimmer-read-video-in-the-sm_86-port.patch), on top of `e1e10a38e`). The `v0.10.0-sm86.e1e10a3` prebuilt release does not have it and refuses Glimmer videos; its text and image input are unaffected.
 - **Models compiled (`BASALT_MODELS=all`):** `qwen4exp`, `deepseek41`, `qwen35`, `qwen35moe`, `hy4flash`, `inkling2`, `ernie55`, `gemma4`, `glm5next`, `mistral5`, `museglimmer`.
 - **Target pack:** [`Plaguekind/Qwen4-35B-A3B-Parasyte-basalt`](https://huggingface.co/Plaguekind/Qwen4-35B-A3B-Parasyte-basalt) (`Qwen4-35B-A3B-Parasyte.basalt`, 43.14 GiB).
 
 ## Prebuilt Install (RTX 3090 `sm_86`)
 
-Prebuilt Linux x64 binaries (`basalt`, `basalt-bench`, `basalt-probe`, `basalt-vision`), the Python server, expert profiles, configs, and helper scripts are published on [GitHub Releases](https://github.com/cicalooo/basalt-linux/releases):
+Prebuilt Linux x64 binaries (`basalt`, `basalt-bench`, `basalt-vision`), the Python server, expert profiles, configs, and helper scripts are published on [GitHub Releases](https://github.com/cicalooo/basalt-linux/releases):
 
 ```bash
 curl -fsSL https://github.com/cicalooo/basalt-linux/releases/latest/download/install.sh | bash
@@ -149,7 +150,7 @@ cd /home/user/Projects/basalt-linux
 # 1. Fetch pinned sm_86 port (giocom/basalt-3060X2 sm86 line @ e1e10a38e)
 ./scripts/fetch-source.sh
 
-# 2. Build sm_86 binaries (basalt, basalt-bench, basalt-probe, basalt-vision)
+# 2. Build sm_86 binaries (basalt, basalt-bench, basalt-device, basalt-vision)
 ./scripts/build.sh
 
 # 3. Create Python runtime environment in basalt/.venv

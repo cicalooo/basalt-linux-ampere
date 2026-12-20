@@ -1,0 +1,77 @@
+From 9bf6371415206f3b368ca2e49d03dbc0597c5972 Mon Sep 17 00:00:00 2001
+From: cicalooo <153059103+cicalooo@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 18:57:39 +1100
+Subject: [PATCH] serve: let Muse Glimmer read video in the sm_86 port
+
+The 0.10.0 merge kept the checks from before reads_video(): the engine
+printed its VIDEO line only for models with reads_patches(), and ENCV
+refused the rest. Glimmer reads video through its own processor, so every
+video was refused with "its encoder has not said whether it reads video".
+
+Restore upstream 0.10.0's two checks and its ENCV path through
+ModelSession::encode_video().
+---
+ src/program/serve/session_engine.cpp |  2 +-
+ src/program/serve/session_swap.cpp   | 25 +++++++++++++++++++++++--
+ 2 files changed, 24 insertions(+), 3 deletions(-)
+
+diff --git a/src/program/serve/session_engine.cpp b/src/program/serve/session_engine.cpp
+index 532e5229e..fb43ec4d0 100644
+--- a/src/program/serve/session_engine.cpp
++++ b/src/program/serve/session_engine.cpp
+@@ -128,7 +128,7 @@ int SessionRuntime::init_after_input() {
+     note_free_vram();
+     start_guard();
+     // whether the in-engine encoder reads video: FFmpeg found, for a model that reads the shared patches
+-    if (o.vision_in_engine && sessions_[0]->reads_patches()) std::printf("%s\n", basalt::vision::video_line().c_str());
++    if (o.vision_in_engine && (sessions_[0]->reads_patches() || sessions_[0]->reads_video())) std::printf("%s\n", basalt::vision::video_line().c_str());
+     std::printf("INFO %s%s\n", (identity_words() + sessions_[0]->info_words()).c_str(),
+                 sessions_[0]->prefill_yieldable() ? " prefill_yield_media=1 media_cache=1" : " media_cache=1");
+     kv_ceiling_note();
+diff --git a/src/program/serve/session_swap.cpp b/src/program/serve/session_swap.cpp
+index 658363732..118947d78 100644
+--- a/src/program/serve/session_swap.cpp
++++ b/src/program/serve/session_swap.cpp
+@@ -196,7 +196,7 @@ bool SessionRuntime::next_batch_window() {
+ }
+ 
+ // ENC <image> <out> [<image> <out> ...]: one `ENC OK <n> <nx> <ny> <ms>` per image, or one `ENC ERR <message>`.
+-// ENCV <video> <out> [k=v ...] (a model that reads the shared preprocessor's patches): one `ENC OK <groups> <nx> <ny>
++// ENCV <video> <out> [k=v ...] (a model that reads the shared preprocessor's patches, or video itself): one `ENC OK <groups> <nx> <ny>
+ // <ms> <time,time,...>`, the file holding one record per two-frame group.
+ void SessionRuntime::enc_command(const std::string& cmd) {
+     const bool video = cmd.rfind("ENCV ", 0) == 0;
+@@ -216,8 +216,29 @@ void SessionRuntime::enc_command(const std::string& cmd) {
+         vo.group_tokens = geo.max_tokens;
+         basalt::vision::Video v;
+         const auto te = Clock::now();
+-        if (!session().reads_patches()) fail = "this model reads no video";
++        if (!session().reads_patches()) vo.fps = 0;   // a request that names no rate takes the model processor's
++        if (!session().reads_patches() && !session().reads_video()) fail = "this model reads no video";
+         else if (!basalt::vision::parse_encv(cmd, vpath, opath, vo, fail)) {
++        } else if (!session().reads_patches()) {   // the model's own processor
++            std::FILE* fo = basalt::platform::open_file_utf8(opath, "wb");
++            const int we = errno;
++            if (!fo) fail = "cannot write " + opath + " (errno " + std::to_string(we) + ")";
++            int groups = 0;
++            basalt::model::ImageGrid grid;
++            std::vector<double> times;
++            const auto put = [&](const std::vector<float>& rows, int n) {
++                if (write_record(fo, rows, n, {0, 0})) return true;
++                fail = "short write to " + opath;
++                return false;
++            };
++            if (fo) {
++                const basalt::model::Result er = session().encode_video(vpath, vo.fps, vo.max_frames, put, groups, grid, times);
++                if (!er.ok() && fail.empty()) fail = er.message;
++                std::fclose(fo);
++            }
++            if (fail.empty())
++                replies.push_back("ENC OK " + std::to_string(groups) + " " + std::to_string(grid.nx) + " " + std::to_string(grid.ny) +
++                                  " " + std::to_string(ms_since(te)) + " " + basalt::vision::times_text(times));
+         } else if (!basalt::vision::read_video(vpath, vo, v, fail)) {
+         } else {
+             std::vector<float> patches, rows;
+-- 
+2.56.1
+

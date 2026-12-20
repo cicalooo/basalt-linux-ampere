@@ -44,7 +44,7 @@ cmake -S "$SRC_DIR" -B "$SRC_DIR/$BUILD_DIR" -G Ninja \
   -DBASALT_MODELS="$MODELS" \
   -DBUILD_TESTING=ON
 
-TARGETS=(basalt basalt-bench basalt-probe basalt-vision)
+TARGETS=(basalt basalt-bench basalt-device basalt-vision)
 if [ "$WITH_CPU_TESTS" = "1" ]; then
   mapfile -t cpu_targets < <(python3 - "$SRC_DIR/$BUILD_DIR" <<'PY'
 import json, pathlib, re, subprocess, sys
@@ -75,7 +75,7 @@ echo "Building ${#TARGETS[@]} target(s) with $JOBS jobs..."
 cmake --build "$SRC_DIR/$BUILD_DIR" -j"$JOBS" --target "${TARGETS[@]}"
 
 echo "Built binaries:"
-for bin in basalt basalt-bench basalt-probe basalt-vision; do
+for bin in basalt basalt-bench basalt-device basalt-vision; do
   path="$SRC_DIR/bin/$bin"
   if [ -x "$path" ]; then
     echo "  $path"
