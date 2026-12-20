@@ -2,8 +2,8 @@
 
 Native **Linux x64** [Basalt](https://github.com/jesdga95/basalt) build and configuration tuned for a single **NVIDIA GeForce RTX 3090 (GA102 · `sm_86` · 24 GB VRAM)** with **64 GB system RAM**, full **text, image, and video vision** support, and the uncensored **Qwen4-35B-A3B-Parasyte** pack.
 
-- **Engine port:** [`giocom/basalt-3060X2`](https://github.com/giocom/basalt-3060X2) branch `sm86-rtx3060` pinned at [`bf3dceaf`](https://github.com/giocom/basalt-3060X2/commit/bf3dceaf75170317ae4419620c2b7e192eed241c) (2026-12-05, `v0.6.2-602-ga362ba4c` upstream merge with Qwen4 PRs #1242/#1258 and image verify fixes).
-- **Models compiled (`BASALT_MODELS=all`):** `qwen4exp`, `deepseek41`, `qwen35`, `qwen35moe`, `hy4flash`, `inkling2`, `ernie55`, `gemma4`, `glm5next`.
+- **Engine port:** upstream [`jesdga95/basalt`](https://github.com/jesdga95/basalt) `v0.10.0` grafted onto the Ampere fork [`giocom/basalt-3060X2`](https://github.com/giocom/basalt-3060X2) `sm86` line (Mistral 5 base `027c7aa0`), pinned at local commit `e1e10a38e` on branch `sm86-glimmer-rtx3090` (not yet pushed to the fork — no push rights; the prebuilt artifact below is built from it). Includes Muse Glimmer 1.5 (`museglimmer`) with its prompt attention ported from TMA/mbarrier to manual `sm_86` tile staging.
+- **Models compiled (`BASALT_MODELS=all`):** `qwen4exp`, `deepseek41`, `qwen35`, `qwen35moe`, `hy4flash`, `inkling2`, `ernie55`, `gemma4`, `glm5next`, `mistral5`, `museglimmer`.
 - **Target pack:** [`Plaguekind/Qwen4-35B-A3B-Parasyte-basalt`](https://huggingface.co/Plaguekind/Qwen4-35B-A3B-Parasyte-basalt) (`Qwen4-35B-A3B-Parasyte.basalt`, 43.14 GiB).
 
 ## Prebuilt Install (RTX 3090 `sm_86`)
@@ -80,14 +80,14 @@ All section sizes below were read directly from each pack's 64 KiB `BASALTMF` v2
 | `gguf` — `per_layer_token_embd` (PLE n-gram table) | **20.266 GiB** | **SSD + 64 GB OS Page Cache** — **never loaded into VRAM**; streamed on demand |
 | `gguf` — non-PLE Q8_0 (`output`, `token_embd`, `attn_*`, `ssm_out`, `shexp`) | **~2.926 GiB** | **GPU VRAM** |
 | `dense` + `dense.index` | **0.742 GiB** | **GPU VRAM** |
-| `hc8` (8-bit hyper-connections) | **0.360 GiB** | **GPU VRAM** *(required by `sm86-rtx3060@bf3dceaf`)* |
+| `hc8` (8-bit hyper-connections) | **0.360 GiB** | **GPU VRAM** *(required by `sm86-glimmer-rtx3090@e1e10a38e`)* |
 | `dflash2` + `mtp/*` drafters | **0.736 + 0.332 GiB** | **GPU VRAM** (DFlash 2 is active by default on single-GPU runs) |
 | `vision/mmproj` + `vision/text_vocab` (BF16 Qwen3-VL) | **0.841 + 0.010 GiB** | **0 GiB idle VRAM** with `"vision": "dynamic"` (borrows expert-cache slots on demand) |
 | KV Cache (`kv: int8`, `max-context: 65536`, `max-running: 2`) | **4.0 GiB elastic KV** (with 2 batch slots instead of 64) | **GPU VRAM** (10 QSA attention layers + 30 GDN recurrent states) |
 
 > **Single-3090 `max-running` Tuning:** By default, Basalt allocates 64 concurrent batch slot sessions, which reserves **3.9 GiB** of `CUDA0` VRAM (observed during initial smoke testing: `cuda0=5.9 GiB`, `ram=13.8 GiB`, leaving `2,190` expert cache slots / `3.6 GiB` instead of `4,570`). `configs/rtx3090-parasyte-vision.json` sets `"max-running": 2` so ~3.8 GiB is reclaimed directly for the VRAM expert cache (`~4,500` slots) while still supporting 2 concurrent requests.
 
-> **Compatibility Warning:** Newer upstream `jesdga/Qwen4-35B-A3B-Basalt` (`Qwen4-35B-A3B-NVFP4.basalt`, 32.02 GiB) removed `hc8` and switched to `hc_fp8`, `dense_i8`, and `head_i8`. Because `sm86-rtx3060@bf3dceaf` requires `hc8`, the official pack is refused at load. Always check unfamiliar packs first with `./scripts/check-pack.py`.
+> **Compatibility Warning:** Newer upstream `jesdga/Qwen4-35B-A3B-Basalt` (`Qwen4-35B-A3B-NVFP4.basalt`, 32.02 GiB) removed `hc8` and switched to `hc_fp8`, `dense_i8`, and `head_i8`. Because `sm86-glimmer-rtx3090@e1e10a38e` requires `hc8`, the official pack is refused at load. Always check unfamiliar packs first with `./scripts/check-pack.py`.
 
 ### Uncensored Alternatives / Fallbacks
 
@@ -146,7 +146,7 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 ```bash
 cd /home/user/Projects/basalt-linux
 
-# 1. Fetch pinned sm_86 port (giocom/basalt-3060X2 @ bf3dceaf)
+# 1. Fetch pinned sm_86 port (giocom/basalt-3060X2 sm86 line @ e1e10a38e)
 ./scripts/fetch-source.sh
 
 # 2. Build sm_86 binaries (basalt, basalt-bench, basalt-probe, basalt-vision)
@@ -172,12 +172,11 @@ cd /home/user/Projects/basalt-linux
 
 | Check | Result | Notes |
 |---|---|---|
-| `./scripts/build.sh` (`MODELS=all`, GCC 16.2.1, CUDA 13.5.37) | **PASS** | `basalt`, `basalt-bench`, `basalt-probe`, `basalt-vision` built cleanly (`v0.6.2`). GPU parity target `narrow_bf16_parity` is excluded from default targets because it uses `sm_90+` `mul.rn.bf16x2` PTX. |
-| `cuobjdump --list-elf basalt/bin/basalt` | **PASS** | `157` `sm_86` ELFs, `0` `sm_120` ELFs. |
+| `./scripts/build.sh` (`MODELS=all`, GCC 16.2.1, CUDA 13.5.37) | **PASS** | `basalt`, `basalt-bench`, `basalt-probe`, `basalt-vision` built cleanly (`v0.10.0`). GPU parity target `narrow_bf16_parity` is excluded from default targets because it uses `sm_90+` `mul.rn.bf16x2` PTX. |
+| `cuobjdump --list-elf basalt/bin/basalt` | **PASS** | `190` `sm_86` ELFs, `0` `sm_120` ELFs. |
 | `ldd basalt/bin/basalt basalt/bin/basalt-vision` | **PASS** | Zero missing shared libraries. |
-| `ctest -L cpu -V -R 'ffmpeg\|video\|vision\|mrope'` | **PASS (11/11)** | Includes `ffmpeg_load_test` (`FFmpeg 9`, `libavformat.so.63`), `ffmpeg_abi_test` (`libavformat 63`), `video_test`, and `mrope_positions_test`. |
-| `ctest -L cpu -E '^gpu_select_test$'` | **PASS (143/143)** | `inkling2_tokenizer_test` skipped (no external tokenizer dir). `gpu_select_test` fails on `sm_86` only because its synthetic fixture hardcodes major `12` (`sm_126`), which `choose_gpus` rejects on an `sm_86` build. |
-| `serve/tests` (`unittest discover`) | **PASS (1880 tests)** | 1880 ran, 18 skipped, 0 failures. |
+| `basalt --version` / `--list-flags` / `--help` | **PASS** | Reports `v0.10.0`; `--hanja-*` fork flags and all model flags listed. Smoke only — no model execution in this build's verification. |
+| `serve.tests.test_museglimmer_*` (`unittest`, text only) | **PASS (23 tests)** | Glimmer dialect/template/vision parser tests. Full `ctest`/serve suites not run for this release (GPU and CPU inference testing is done manually by the maintainer). |
 | Config & flag check (`serve.config` + `--list-flags`) | **PASS** | `configs/rtx3090-parasyte-vision.json` resolves cleanly and all engine flags match `basalt --list-flags`. |
 | `./scripts/check-pack.py` (64 KiB header probe) | **PASS** | `Parasyte.basalt` & `Parasyte-light.basalt` -> `COMPATIBLE`; official `jesdga` NVFP4 -> `INCOMPATIBLE` (exit 1). |
 
