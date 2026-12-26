@@ -1,0 +1,386 @@
+From 428dda100b7178908973cc5d8e1822809bd93755 Mon Sep 17 00:00:00 2001
+From: cicalooo <153059103+cicalooo@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 14:01:57 +1100
+Subject: [PATCH] museglimmer: dense STQ-Trellis packs run on sm_86
+
+The MXFP8 prompt kernels use the block-scaled mxf8f6f4 mma, which starts at
+compute capability 12.0. Build them only there; below it the prompt runs the
+FP16 path (m16n8k16, fp32 accumulation), and asking for MXFP8 throws. The
+decode kernels already use only sm_80 instructions and keep their launch
+configuration.
+
+Add pdl_consume_plain, which the STQ launches use, as in upstream d0a8417ce.
+
+stq_decode_test builds the kernels' own PAIR1 tile decode for the host and
+compares it with the reference codec at every rate, bit for bit. The prompt
+parity test now covers the FP16 path's row and chunk invariance.
+
+Checked without a GPU run: the CPU tests pass, and the sm_86 code of the STQ
+kernels has its mma instructions, no stack spills and no empty bodies.
+---
+ docs/models/museglimmer.md                    |   1 +
+ include/basalt/kernels/pdl.hpp                |   9 ++
+ .../basalt/models/museglimmer/stq_dense.hpp   |   4 +-
+ src/models/museglimmer/kernels/stq_dense.cu   |   2 +-
+ src/models/museglimmer/kernels/stq_prompt.cu  |  41 ++++---
+ .../kernels/stq_prompt_internal.cuh           |   4 +
+ src/models/museglimmer/museglimmer.cmake      |  18 ++-
+ tests/models/museglimmer/stq_decode_test.cpp  | 107 ++++++++++++++++++
+ tests/models/museglimmer/stq_prompt_parity.cu |   9 +-
+ 9 files changed, 170 insertions(+), 25 deletions(-)
+ create mode 100644 tests/models/museglimmer/stq_decode_test.cpp
+
+diff --git a/docs/models/museglimmer.md b/docs/models/museglimmer.md
+index 1fe21e76a..62cfb0ccf 100644
+--- a/docs/models/museglimmer.md
++++ b/docs/models/museglimmer.md
+@@ -59,6 +59,7 @@ The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,
+   overflow-safe FP16 block-MMA accumulation with FP32 outer folding, preserving exact 32-bit row identity across batch and
+   window widths, CUDA graph replay, and `--gpu-mode split`. Prompt chunks run block-scaled MXFP8 (`mxf8f6f4`, FP32
+   accumulation) with row-invariant chunk splits and alias STQ activation scratch onto dead attention buffers.
++  A build below compute capability 12.0 has no MXFP8 mma: its prompt chunks run FP16 products with FP32 accumulation.
+ 
+ ## Memory
+ 
+diff --git a/include/basalt/kernels/pdl.hpp b/include/basalt/kernels/pdl.hpp
+index 753d568cd..b9e3d8049 100644
+--- a/include/basalt/kernels/pdl.hpp
++++ b/include/basalt/kernels/pdl.hpp
+@@ -153,5 +153,14 @@ inline void launch_pdl(void (*kernel)(KArgs...), dim3 grid, dim3 block, size_t s
+     kernel<<<grid, block, smem, stream>>>(args...);
+ }
+ 
++/// Consumes one plain allowance of the scope, as launch_pdl's plain branch does; true when one was consumed.
++inline bool pdl_consume_plain() {
++#if defined(PDL_LAUNCH)
++    PdlState& ps = pdl_state();
++    if (ps.on && ps.plain > 0) { --ps.plain; return true; }
++#endif
++    return false;
++}
++
+ }  // namespace basalt::kernels
+ #endif
+diff --git a/include/basalt/models/museglimmer/stq_dense.hpp b/include/basalt/models/museglimmer/stq_dense.hpp
+index 6c5d4aded..a56836aad 100644
+--- a/include/basalt/models/museglimmer/stq_dense.hpp
++++ b/include/basalt/models/museglimmer/stq_dense.hpp
+@@ -50,9 +50,9 @@ enum class StqPromptMode {
+     Mxfp8All = 2,   ///< MXFP8 (mxf8f6f4, f32 accum) for both Attention and MLP
+ };
+ 
+-/// Active prompt mode (defaults to Mxfp8All).
++/// Active prompt mode (defaults to Mxfp8All; Fp16 in a build below compute capability 12.0, which has no MXFP8 mma).
+ StqPromptMode stq_prompt_mode();
+-/// Overrides the active prompt mode (for parity tests).
++/// Overrides the active prompt mode (for parity tests). Throws for Mxfp8All in a build without it.
+ void stq_set_prompt_mode(StqPromptMode mode);
+ 
+ /// Bytes of StqDecodeScratch for up to `rows` rows and projection limits (`max_k` = max(2*max(E, qd), F),
+diff --git a/src/models/museglimmer/kernels/stq_dense.cu b/src/models/museglimmer/kernels/stq_dense.cu
+index cc0b14b18..4751947b0 100644
+--- a/src/models/museglimmer/kernels/stq_dense.cu
++++ b/src/models/museglimmer/kernels/stq_dense.cu
+@@ -400,7 +400,7 @@ void stq_prompt_scratch_init(StqPromptScratch& s, void* base, int rows, int64_t
+ void stq_dense_prepare_device() {
+     // Decode kernels use <= 17 KiB static SMEM; cache current device SM count and configure MXFP8 prompt SMEM before capture.
+     (void) current_device_sm_count();
+-    stq_prompt_mxfp8_prepare_device();
++    if constexpr (kMxfp8Prompt) stq_prompt_mxfp8_prepare_device();
+ }
+ 
+ void stq_dense_gemm(const StqDenseMat& m, const void* x, bool x_bf16, float* y, int64_t ld_y, int T,
+diff --git a/src/models/museglimmer/kernels/stq_prompt.cu b/src/models/museglimmer/kernels/stq_prompt.cu
+index a8f5c8e49..b76872704 100644
+--- a/src/models/museglimmer/kernels/stq_prompt.cu
++++ b/src/models/museglimmer/kernels/stq_prompt.cu
+@@ -1,6 +1,7 @@
+ // src/models/museglimmer/kernels/stq_prompt.cu - dense STQ-Trellis (PAIR1) prompt path for Muse Glimmer (M = 1..kChunk):
+ //   - Default prompt mode Mxfp8All: block-scaled MXFP8 (mxf8f6f4) for both Attention and MLP;
+ //     Hybrid (FP16 Attention + MXFP8 MLP) and Fp16 (FP16->FP32 reference) are retained for parity tests.
++//     Below compute capability 12.0 there is no MXFP8 mma: the default is Fp16, and Hybrid's MLP runs in Fp16 too.
+ //   - Fused FP32 RMS norm + gate/up Hadamard-128 + FP16 block scaling (Fp16 path).
+ //   - Row-invariant across M, chunk splits, and multi-GPU splits with zero persistent weight dequantization buffer.
+ #include "basalt/models/museglimmer/stq_dense.hpp"
+@@ -28,7 +29,7 @@ void check_cuda(const char* what) {
+         throw std::runtime_error(std::string("museglimmer ") + what + ": " + cudaGetErrorString(e));
+ }
+ 
+-std::atomic<int> g_prompt_mode{static_cast<int>(StqPromptMode::Mxfp8All)};
++std::atomic<int> g_prompt_mode{static_cast<int>(kMxfp8Prompt ? StqPromptMode::Mxfp8All : StqPromptMode::Fp16)};
+ 
+ // ---- FP32 RMS norm (same 1024-thread reduction order as glue.cu's ffn_end) -------------------------------------------
+ 
+@@ -523,7 +524,11 @@ StqPromptMode stq_prompt_mode() {
+     return static_cast<StqPromptMode>(g_prompt_mode.load(std::memory_order_acquire));
+ }
+ 
+-void stq_set_prompt_mode(StqPromptMode mode) { g_prompt_mode.store((int) mode, std::memory_order_release); }
++void stq_set_prompt_mode(StqPromptMode mode) {
++    if (!kMxfp8Prompt && mode == StqPromptMode::Mxfp8All)
++        throw std::invalid_argument("stq_set_prompt_mode: MXFP8 needs compute capability 12.0");
++    g_prompt_mode.store((int) mode, std::memory_order_release);
++}
+ 
+ void stq_rms_norm_f32(const float* x, const float* w, float eps, int rows, int width, float* out, void* stream) {
+     if (rows <= 0) return;
+@@ -540,9 +545,11 @@ void stq_prompt_gemm(const StqDenseMat& m, const void* x, bool x_bf16, float* y,
+     validate_prompt_mat(m, M, sc);
+     const cudaStream_t st = static_cast<cudaStream_t>(stream);
+     const StqPromptMode mode = stq_prompt_mode();
+-    if (mode == StqPromptMode::Mxfp8All) {
+-        stq_prompt_mxfp8_gemm(m, x, x_bf16, y, ld_y, M, sc, st);
+-        return;
++    if constexpr (kMxfp8Prompt) {
++        if (mode == StqPromptMode::Mxfp8All) {
++            stq_prompt_mxfp8_gemm(m, x, x_bf16, y, ld_y, M, sc, st);
++            return;
++        }
+     }
+     const bool use_wide = m.K > sc.max_e;
+     if (use_wide && m.K > sc.max_f) throw std::invalid_argument("stq_prompt_gemm: K exceeds scratch");
+@@ -567,9 +574,11 @@ void stq_prompt_swiglu(const StqDenseMat& gate, const StqDenseMat& up, const voi
+     if (gate.rows != up.rows || gate.K != up.K || gate.K > sc.max_e)
+         throw std::invalid_argument("stq_prompt_swiglu: gate/up shape or scratch mismatch");
+     const cudaStream_t st = static_cast<cudaStream_t>(stream);
+-    if (stq_prompt_mode() != StqPromptMode::Fp16) {
+-        stq_prompt_mxfp8_swiglu(gate, up, x, x_bf16, y_f32, act_h, M, sc, st);
+-        return;
++    if constexpr (kMxfp8Prompt) {
++        if (stq_prompt_mode() != StqPromptMode::Fp16) {
++            stq_prompt_mxfp8_swiglu(gate, up, x, x_bf16, y_f32, act_h, M, sc, st);
++            return;
++        }
+     }
+     run_swiglu_strips_fp16(gate, up, x, x_bf16, nullptr, 0.f, M, y_f32, act_h, nullptr, nullptr, nullptr, sc, st);
+ }
+@@ -583,9 +592,11 @@ void stq_prompt_mlp(const StqDenseMat& gate, const StqDenseMat& up, const StqDen
+     if (gate.rows != up.rows || gate.K != up.K || down.K != gate.rows || gate.K > sc.max_e || down.K > sc.max_f)
+         throw std::invalid_argument("stq_prompt_mlp: gate/up/down shape or scratch mismatch");
+     const cudaStream_t st = static_cast<cudaStream_t>(stream);
+-    if (stq_prompt_mode() != StqPromptMode::Fp16) {
+-        stq_prompt_mxfp8_mlp(gate, up, down, x, x_bf16, nullptr, 0.f, y, ld_y, M, sc, st);
+-        return;
++    if constexpr (kMxfp8Prompt) {
++        if (stq_prompt_mode() != StqPromptMode::Fp16) {
++            stq_prompt_mxfp8_mlp(gate, up, down, x, x_bf16, nullptr, 0.f, y, ld_y, M, sc, st);
++            return;
++        }
+     }
+     __half* hi_down = reinterpret_cast<__half*>(sc.hi_down);
+     run_swiglu_strips_fp16(gate, up, x, x_bf16, nullptr, 0.f, M, nullptr, nullptr, down.suh, hi_down, sc.inv_down, sc, st);
+@@ -606,9 +617,11 @@ void stq_prompt_norm_mlp(const StqDenseMat& gate, const StqDenseMat& up, const S
+         gate.K > kNormHeld * kNormThreads)
+         throw std::invalid_argument("stq_prompt_norm_mlp: shape or scratch mismatch");
+     const cudaStream_t st = static_cast<cudaStream_t>(stream);
+-    if (stq_prompt_mode() != StqPromptMode::Fp16) {
+-        stq_prompt_mxfp8_mlp(gate, up, down, x, false, norm_w, eps, y, ld_y, M, sc, st);
+-        return;
++    if constexpr (kMxfp8Prompt) {
++        if (stq_prompt_mode() != StqPromptMode::Fp16) {
++            stq_prompt_mxfp8_mlp(gate, up, down, x, false, norm_w, eps, y, ld_y, M, sc, st);
++            return;
++        }
+     }
+     __half* hi_down = reinterpret_cast<__half*>(sc.hi_down);
+     run_swiglu_strips_fp16(gate, up, x, false, norm_w, eps, M, nullptr, nullptr, down.suh, hi_down, sc.inv_down, sc, st);
+diff --git a/src/models/museglimmer/kernels/stq_prompt_internal.cuh b/src/models/museglimmer/kernels/stq_prompt_internal.cuh
+index 55351958b..216f2aca4 100644
+--- a/src/models/museglimmer/kernels/stq_prompt_internal.cuh
++++ b/src/models/museglimmer/kernels/stq_prompt_internal.cuh
+@@ -11,6 +11,10 @@
+ 
+ namespace basalt::models::museglimmer::stq_detail {
+ 
++/// The build has the MXFP8 prompt path: its block-scaled mma (mxf8f6f4) starts at compute capability 12.0. Without it the
++/// functions below are not built, and every prompt product runs on the fp16 tensor cores (StqPromptMode::Fp16).
++inline constexpr bool kMxfp8Prompt = BASALT_CUDA_CC >= 120;
++
+ /// Configures dynamic shared memory attributes for MXFP8 prompt kernels on the current device (before graph capture).
+ void stq_prompt_mxfp8_prepare_device();
+ 
+diff --git a/src/models/museglimmer/museglimmer.cmake b/src/models/museglimmer/museglimmer.cmake
+index e61dfd17e..448ad06e6 100644
+--- a/src/models/museglimmer/museglimmer.cmake
++++ b/src/models/museglimmer/museglimmer.cmake
+@@ -1,14 +1,16 @@
+ # src/models/museglimmer/museglimmer.cmake - the Muse Glimmer model: its kernels, its library and its tests.
+-add_library(museglimmer_stq_mxfp8 STATIC src/models/museglimmer/kernels/stq_prompt_mxfp8.cu)
+-set_target_properties(museglimmer_stq_mxfp8 PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})   # block-scaled mxf8f6f4 mma
+-target_include_directories(museglimmer_stq_mxfp8 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+-target_link_libraries(museglimmer_stq_mxfp8 PUBLIC ${_gpu_runtime_target})
++if(BASALT_CUDA_CC GREATER_EQUAL 120)   # block-scaled mxf8f6f4 mma; older cards read STQ prompts in fp16 (stq_prompt.cu)
++  add_library(museglimmer_stq_mxfp8 STATIC src/models/museglimmer/kernels/stq_prompt_mxfp8.cu)
++  set_target_properties(museglimmer_stq_mxfp8 PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
++  target_include_directories(museglimmer_stq_mxfp8 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
++  target_link_libraries(museglimmer_stq_mxfp8 PUBLIC ${_gpu_runtime_target})
++endif()
+ add_library(museglimmer_kernels STATIC src/models/museglimmer/kernels/attn.cu src/models/museglimmer/kernels/attn_mma.cu
+   src/models/museglimmer/kernels/attn_prompt.cu src/models/museglimmer/kernels/glue.cu
+   src/models/museglimmer/kernels/stq_dense.cu src/models/museglimmer/kernels/stq_dense_ws.cu
+   src/models/museglimmer/kernels/stq_prompt.cu)
+ target_include_directories(museglimmer_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+-target_link_libraries(museglimmer_kernels PUBLIC museglimmer_stq_mxfp8 ${_gpu_runtime_target})
++target_link_libraries(museglimmer_kernels PUBLIC $<TARGET_NAME_IF_EXISTS:museglimmer_stq_mxfp8> ${_gpu_runtime_target})
+ add_library(model_museglimmer STATIC src/models/museglimmer/adapter.cpp src/models/museglimmer/pack.cpp src/models/museglimmer/model.cpp
+   src/models/museglimmer/prompt.cpp src/models/museglimmer/session.cpp src/models/museglimmer/session_decode.cpp
+   src/models/museglimmer/session_forward.cpp src/models/museglimmer/session_prompt.cpp src/models/museglimmer/session_state.cpp
+@@ -33,6 +35,12 @@ if(BUILD_TESTING)
+   target_link_libraries(museglimmer_stq_pack_test PRIVATE model_museglimmer model_file ${_gpu_runtime_target})
+   basalt_cpu_test(NAME museglimmer_stq_pack COMMAND museglimmer_stq_pack_test)
+   set_tests_properties(museglimmer_stq_pack PROPERTIES SKIP_RETURN_CODE 77)
++  # the kernels' own PAIR1 tile decode (stq_pair_common.cuh) built for the host, against the reference codec (CPU)
++  add_executable(museglimmer_stq_decode_test tests/models/museglimmer/stq_decode_test.cpp)
++  target_include_directories(museglimmer_stq_decode_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
++  target_link_libraries(museglimmer_stq_decode_test PRIVATE kernels_cpu)
++  target_compile_options(museglimmer_stq_decode_test PRIVATE -fno-strict-aliasing)   # the header reads words as __half2, as nvcc does
++  basalt_cpu_test(NAME museglimmer_stq_decode COMMAND museglimmer_stq_decode_test)
+   # a pack's greedy tokens and repeat bits (needs the pack in BASALT_MUSEGLIMMER_PACK and a device, else skipped)
+   add_executable(museglimmer_forward_test tests/models/museglimmer/forward_test.cpp)
+   target_include_directories(museglimmer_forward_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
+diff --git a/tests/models/museglimmer/stq_decode_test.cpp b/tests/models/museglimmer/stq_decode_test.cpp
+new file mode 100644
+index 000000000..296fc5f16
+--- /dev/null
++++ b/tests/models/museglimmer/stq_decode_test.cpp
+@@ -0,0 +1,107 @@
++// tests/models/museglimmer/stq_decode_test.cpp - the dense STQ kernels' own PAIR1 decode (stq_pair_common.cuh: the static
++// and the runtime bit windows and the pair codebook) built for the host, against the reference codec: every even rate, all
++// 32 lanes of both tiles of a pair, the same fp16 bits. CPU only; the tensor-core products are stq_dense_parity.cu's.
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <random>
++#include <vector>
++
++// The device intrinsics the decode uses, as the CUDA math API defines them.
++inline uint32_t __funnelshift_l(uint32_t lo, uint32_t hi, uint32_t s) {
++    return (uint32_t) (((((uint64_t) hi << 32) | lo) << (s & 31)) >> 32);
++}
++inline uint32_t __funnelshift_r(uint32_t lo, uint32_t hi, uint32_t s) {
++    return (uint32_t) ((((uint64_t) hi << 32) | lo) >> (s & 31));
++}
++inline uint32_t __byte_perm(uint32_t x, uint32_t y, uint32_t s) {
++    const uint64_t v = ((uint64_t) y << 32) | x;
++    uint32_t r = 0;
++    for (int i = 0; i < 4; ++i) r |= (uint32_t) ((v >> (8 * ((s >> (4 * i)) & 7))) & 0xff) << (8 * i);
++    return r;
++}
++// Named by the header's other helpers, which this test never calls.
++uint32_t __cvta_generic_to_shared(const void*);
++float __shfl_xor_sync(uint32_t, float, int);
++void __syncthreads();
++uint32_t __float_as_uint(float);
++float __uint_as_float(uint32_t);
++
++#include "models/museglimmer/kernels/stq_pair_common.cuh"
++
++#include "basalt/kernels/cpu/exl3_cpu.hpp"
++
++namespace cpu = basalt::kernels::cpu;
++namespace sd = basalt::models::museglimmer::stq_detail;
++
++namespace {
++
++int g_failures = 0;
++
++// One lane's A fragment against rows gid, gid + 8 and inputs 2 tig, 2 tig + 8 of the reference tile w[row][16].
++void check_lane(const char* path, int n, int lane, const uint32_t (&a)[4], const float* w) {
++    const int gid = lane >> 2, tig = lane & 3;
++    for (int r = 0; r < 4; ++r) {
++        const int row = gid + 8 * (r & 1), k = 2 * tig + 8 * (r >> 1);
++        for (int h = 0; h < 2; ++h) {
++            const float got = __half2float(__ushort_as_half((uint16_t) (a[r] >> (16 * h)))), want = w[row * 16 + k + h];
++            if (got == want) continue;
++            if (g_failures++ < 8)
++                std::printf("FAIL: %s n=%d lane %d row %d k %d: %g, reference %g\n", path, n, lane, row, k + h, got, want);
++        }
++    }
++}
++
++template<class LW>
++void words(const LW& lw, const uint32_t* tile, uint32_t (&w)[LW::NW]) {
++    for (int j = 0; j < LW::NW; ++j) w[j] = tile[lw.idx[j]];
++}
++
++template<int KIND>
++void check_dynamic(int n, int lane, const uint32_t* tile, const float* ref) {
++    const sd::PairRow p = sd::pair_row(n);
++    const sd::DynPairWin<KIND> lw(lane, n);
++    uint32_t w[sd::DynPairWin<KIND>::NW], a[4];
++    words(lw, tile, w);
++    lw.frag(w, p.mult, p.mask0, sd::pair_mask1_rot3(p), a);
++    check_lane("dynamic", n, lane, a, ref);
++}
++
++template<int N>
++void check_rate(std::mt19937& rng) {
++    constexpr int kPairs = 64;
++    std::vector<uint32_t> tiles((size_t) kPairs * N);   // [pair][2][N/2] words: 32 output rows by 16 inputs a pair
++    for (uint32_t& v : tiles) v = rng();
++    float ref[32 * 16];
++    for (int t = 0; t < kPairs; ++t) {
++        const uint32_t* pair = tiles.data() + (size_t) t * N;
++        cpu::stq_dequant_inner(cpu::kStqPairTypeBase + (N - 24) / 2, reinterpret_cast<const uint8_t*>(pair), 16, 32, ref);
++        for (int half = 0; half < 2; ++half)
++            for (int lane = 0; lane < 32; ++lane) {
++                const uint32_t* tile = pair + half * (N / 2);
++                const sd::StaticPairWin<N> lw(lane);
++                uint32_t w[sd::StaticPairWin<N>::NW], a[4];
++                words(lw, tile, w);
++                lw.frag(w, a);
++                check_lane("static", N, lane, a, ref + half * 256);
++                // the kernels' dispatch: one funnel up to n = 42, two above
++                if (N <= 42) check_dynamic<1>(N, lane, tile, ref + half * 256);
++                else check_dynamic<2>(N, lane, tile, ref + half * 256);
++            }
++    }
++}
++
++template<int N>
++void check_rates(std::mt19937& rng) {
++    check_rate<N>(rng);
++    if constexpr (N < 64) check_rates<N + 2>(rng);
++}
++
++}  // namespace
++
++int main() {
++    std::mt19937 rng(0xCA27);
++    check_rates<24>(rng);
++    std::printf("%s\n", g_failures ? "FAILED" : "all ok");
++    return g_failures ? 1 : 0;
++}
+diff --git a/tests/models/museglimmer/stq_prompt_parity.cu b/tests/models/museglimmer/stq_prompt_parity.cu
+index d873aa605..7b979d11f 100644
+--- a/tests/models/museglimmer/stq_prompt_parity.cu
++++ b/tests/models/museglimmer/stq_prompt_parity.cu
+@@ -311,7 +311,7 @@ void run_bench(const mg::StqPromptScratch& sc, cudaStream_t st) {
+         std::printf("\n%s (n=48 / 3.0 bpw):\n", c.name);
+         for (int M : Ms) {
+             std::printf("  M=%4d:", M);
+-            for (int mi = 0; mi < 3; ++mi) {
++            for (int mi = 0; mi < (BASALT_CUDA_CC >= 120 ? 3 : 2); ++mi) {
+                 mg::stq_set_prompt_mode(modes[mi]);
+                 for (int w = 0; w < 3; ++w) mg::stq_prompt_gemm(m.dev(), d_x, false, d_y, c.rows, M, sc, st);
+                 need_cuda(cudaStreamSynchronize(st), "warm");
+@@ -361,11 +361,14 @@ int main(int argc, char** argv) {
+ 
+     test_all_rates(sc, st, mg::StqPromptMode::Fp16, "fp16->f32", 1e-3);
+     test_all_rates(sc, st, mg::StqPromptMode::Hybrid, "fp16->f16", 2e-3);
+-    test_all_rates(sc, st, mg::StqPromptMode::Mxfp8All, "mxfp8", 0.06);
++    test_row_and_chunk_invariance(sc, st, mg::StqPromptMode::Fp16, "fp16->f32", 1e-3);
+     test_row_and_chunk_invariance(sc, st, mg::StqPromptMode::Hybrid, "fp16->f16", 2e-3);
+-    test_row_and_chunk_invariance(sc, st, mg::StqPromptMode::Mxfp8All, "mxfp8", 0.06);
+     test_prompt_mlp(sc, st, mg::StqPromptMode::Fp16, "fp16", 1.5e-3);
+     test_prompt_mlp(sc, st, mg::StqPromptMode::Hybrid, "hybrid-mxfp8", 0.08);
++#if BASALT_CUDA_CC >= 120   // the MXFP8 mma
++    test_all_rates(sc, st, mg::StqPromptMode::Mxfp8All, "mxfp8", 0.06);
++    test_row_and_chunk_invariance(sc, st, mg::StqPromptMode::Mxfp8All, "mxfp8", 0.06);
++#endif
+     if (bench) run_bench(sc, st);
+ 
+     cudaFree(sc_buf);
+-- 
+2.56.1
+

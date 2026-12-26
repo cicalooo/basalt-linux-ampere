@@ -8,3 +8,6 @@ No patches at this level: the pinned `sm86-rtx3060` commit builds cleanly for RT
 
 - `0001`: Muse Glimmer 1.5 reads video (engine commit `9bf637141`).
 - `0002`: its prompt attention runs on `sm_86` (engine commit `74ca90d07`).
+- `0003`, `0004`: upstream `8127f0979` and `38d1606f4`, which `0005` builds on.
+- `0005`: upstream `386cf02cf` (#3637), dense STQ-Trellis (PAIR1) packs.
+- `0006`: STQ prompts and decode on `sm_86` (engine commit `428dda100`).

@@ -17,7 +17,7 @@ trap 'rm -rf "$TMP_STAGE"' EXIT
 
 echo "Collecting canonical Basalt runtime tree via tools/package_release.py..."
 BASE_ARCHIVE="$(python3 "$BASALT_SRC/tools/package_release.py" \
-  --tag v0.10.0-sm86.74ca90d \
+  --tag v0.10.0-sm86.428dda1 \
   --platform linux-x64 \
   --root "$BASALT_SRC" \
   --out "$TMP_STAGE")"

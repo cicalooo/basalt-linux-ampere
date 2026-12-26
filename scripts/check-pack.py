@@ -12,6 +12,7 @@ HEADER_BYTES = 64 * 1024
 MAGIC = b"BASALTMF"
 REQUIRED_BASE = ("dense", "dense.index", "experts", "experts.layout", "gguf", "meta")
 UPSTREAM_INCOMPAT_SECTIONS = ("hc_fp8", "dense_i8", "head_i8")
+STQ_SECTIONS = ("gguf", "stq", "stq.layout", "meta")  # Muse Glimmer 1.5, dense STQ-Trellis PAIR1
 
 
 def read_header(target: str) -> bytes:
@@ -57,6 +58,19 @@ def evaluate_compatibility(parsed: dict) -> dict:
     reasons = []
     warnings = []
 
+    if "stq" in names:
+        missing = [s for s in STQ_SECTIONS if s not in names]
+        return {
+            "engine": "sm86-glimmer-rtx3090",
+            "compatible": not missing,
+            "reasons": [f"Missing required STQ sections: {', '.join(missing)}"] if missing else [],
+            "warnings": ["Vision tower and drafter are tensors of 'gguf'; the engine checks them and the codebook at load."],
+            "vision": [],
+            "drafters": [],
+            "has_hc8": False,
+            "upstream_only_sections": [],
+        }
+
     missing_base = [s for s in REQUIRED_BASE if s not in names]
     if missing_base:
         reasons.append(f"Missing required base sections: {', '.join(missing_base)}")
@@ -86,6 +100,7 @@ def evaluate_compatibility(parsed: dict) -> dict:
         warnings.append("No 'vision/mmproj' section found (text-only pack).")
 
     return {
+        "engine": "sm86-rtx3060@bf3dceaf",
         "compatible": len(reasons) == 0,
         "reasons": reasons,
         "warnings": warnings,
@@ -120,14 +135,15 @@ def print_report(res: dict) -> None:
         sgib = s["bytes"] / (1024 ** 3)
         print(f"    - {s['name']:28s} {sgib:8.3f} GiB  ({s['bytes']:,} B)")
 
-    print(f"  Vision:   {', '.join(res['vision']) if res['vision'] else 'none'}")
-    print(f"  Drafters: {', '.join(res['drafters']) if res['drafters'] else 'none'}")
+    if res["engine"] != "sm86-glimmer-rtx3090":
+        print(f"  Vision:   {', '.join(res['vision']) if res['vision'] else 'none'}")
+        print(f"  Drafters: {', '.join(res['drafters']) if res['drafters'] else 'none'}")
     for w in res["warnings"]:
         print(f"  WARNING:  {w}")
     for r in res["reasons"]:
         print(f"  REASON:   {r}")
 
-    status = "COMPATIBLE (sm86-rtx3060@bf3dceaf)" if res["compatible"] else "INCOMPATIBLE (refused by sm86-rtx3060@bf3dceaf)"
+    status = f"COMPATIBLE ({res['engine']})" if res["compatible"] else f"INCOMPATIBLE (refused by {res['engine']})"
     print(f"  RESULT:   {status}")
 
 

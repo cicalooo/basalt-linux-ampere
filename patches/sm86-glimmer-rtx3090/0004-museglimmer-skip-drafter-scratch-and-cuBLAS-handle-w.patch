@@ -1,0 +1,495 @@
+From f86f2903a1e4b7451898a8f38347637a543d185e Mon Sep 17 00:00:00 2001
+From: matt martinez <contact@mattkm.com>
+Date: Sun, 20 Dec 2026 01:26:15 -0600
+Subject: [PATCH] museglimmer: skip drafter scratch and cuBLAS handle when
+ drafting is off (#3520)
+
+Co-authored-by: giveen <1180939+giveen@users.noreply.github.com>
+(cherry picked from commit 38d1606f46d602748caddc007ac8489b837ee272)
+---
+ src/models/museglimmer/model.cpp          | 26 +++++------
+ src/models/museglimmer/model.hpp          |  8 ++--
+ src/models/museglimmer/prompt.cpp         | 56 +++++++++++++----------
+ src/models/museglimmer/prompt.hpp         |  6 +--
+ src/models/museglimmer/session.cpp        | 23 +++++-----
+ src/models/museglimmer/split.cpp          | 26 ++++++-----
+ tests/models/museglimmer/forward_test.cpp | 30 +++++++++++-
+ 7 files changed, 106 insertions(+), 69 deletions(-)
+
+diff --git a/src/models/museglimmer/model.cpp b/src/models/museglimmer/model.cpp
+index 454898ad3..98e427815 100644
+--- a/src/models/museglimmer/model.cpp
++++ b/src/models/museglimmer/model.cpp
+@@ -248,12 +248,12 @@ bool MuseGlimmerModel::mat(const std::string& name, int64_t rows, int64_t K, cor
+     return m.scale != nullptr;
+ }
+ 
+-uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions);
++uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions, bool drafter);
+ 
+-uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int sessions) {
++uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int sessions, bool drafter) {
+     Pack p;
+     p.geo = g;
+-    return attach_bytes(p, context, kv, sessions) + 256 * kMiB;
++    return attach_bytes(p, context, kv, sessions, drafter) + 256 * kMiB;
+ }
+ 
+ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPlan& reads, std::vector<std::unique_ptr<model::ModelSession>>&) {
+@@ -273,7 +273,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
+     cut_.devices = {device_};
+     if (req.gpus.mode == program::GpuMode::Split && req.gpus.cards.size() > 1) {
+         split_want_ = want;
+-        split_vision_ = vision_room(pack_, req.vision);
++        split_vision_ = vision_room(pack_, req.vision, req.draft && g.draft.layers > 0);
+         if (!split_open(req.gpus, err)) return {model::Status::Error, err};
+     }
+     desc_.arch = "museglimmer";
+@@ -353,11 +353,11 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
+             return true;
+         };
+         if (!vis_.stage(vg, fd_, find, err)) return fail("vision: " + err);
+-        vision_extra = vision_room(pack_, true);
++        vision_extra = vision_room(pack_, true, has_drafter());
+         basalt::log::info("basalt museglimmer", "image encoder: %.2f GiB staged in page-locked RAM, a request's pictures take %.2f GiB "
+                           "of the card while they are read, %.2f GiB of it lent by the prompt path's buffers",
+                           (double) vis_.weights_bytes() / (double) kGiB, (double) vis_.region_bytes() / (double) kGiB,
+-                          (double) PromptPath::bytes(g) / (double) kGiB);
++                          (double) PromptPath::bytes(g, has_drafter()) / (double) kGiB);
+     }
+ 
+     // the context: what the weights leave, less the card's spare
+@@ -375,7 +375,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
+     const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
+     card_spare_ = spare;
+     pool_spares_ = {spare + vision_extra};
+-    const uint64_t one_conv = shared_bytes(g, want, kv_, (int) n_sess) + spare + vision_extra + kSessionOwn + conv_bytes(g, want, kv_, has_drafter());
++    const uint64_t one_conv = shared_bytes(g, want, kv_, (int) n_sess, has_drafter()) + spare + vision_extra + kSessionOwn + conv_bytes(g, want, kv_, has_drafter());
+     const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
+     if (req.kv_floor != 0 && gran == 0) return fail("--kv-pool " + core::kv_floor_text(req.kv_floor) + " needs the driver's virtual memory management");
+     kv_floor_ = req.kv_floor;
+@@ -473,13 +473,13 @@ uint64_t MuseGlimmerModel::pool_room(int card) const {
+ 
+ // The dry run of a start (memory_plan.hpp): plan()'s weights from the pack's tensor table and its context check against
+ // what they leave.
+-uint64_t vision_room(const Pack& pack, bool vision) {
++uint64_t vision_room(const Pack& pack, bool vision, bool drafter) {
+     if (!vision) return 0;
+     vision::Geometry vg;
+     std::string err;
+     const core::Json* kv = pack.file.meta().get("gguf_kv");
+     if (!kv || !vision::read_geometry(*kv, pack.geo.n_embd, pack.geo.rms_eps, vg, err)) return 0;
+-    const uint64_t region = vision::region_bytes(vg), lent = PromptPath::bytes(pack.geo);
++    const uint64_t region = vision::region_bytes(vg), lent = PromptPath::bytes(pack.geo, drafter);
+     return region > lent ? region - lent : 0;
+ }
+ 
+@@ -529,10 +529,10 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
+     c.weights += core::cuda_malloc_bytes((uint64_t) rope_lo_floats(g.hd) * 4) + core::cuda_malloc_bytes((uint64_t) rope_hi_floats(g.hd, want) * 4);
+     const program::VramReserve reserve =
+         program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMuseglimmerReserve.mib, 0);
+-    c.reserve = (uint64_t) reserve.mib * kMiB + vision_room(pack, req.vision);
+-    const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
+-    const uint64_t shared = shared_bytes(g, want, kv, (int) n_sess);
+     const bool drafter = req.draft && g.draft.layers > 0;
++    c.reserve = (uint64_t) reserve.mib * kMiB + vision_room(pack, req.vision, drafter);
++    const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
++    const uint64_t shared = shared_bytes(g, want, kv, (int) n_sess, drafter);
+     const uint64_t conv = kSessionOwn + conv_bytes(g, want, kv, drafter);
+     uint64_t need = shared + c.reserve + conv;
+     c.workspace = shared;
+@@ -557,7 +557,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
+         c.kv_full = std::max(c.kv_full, c.kv);
+     }
+     if (p.why.empty()) {
+-        const uint64_t placed = attach_bytes(pack, want, kv, (int) n_sess) + c.reserve;
++        const uint64_t placed = attach_bytes(pack, want, kv, (int) n_sess, drafter) + c.reserve;
+         const uint64_t budget = free_b > placed ? free_b - placed : 0;
+         const core::KvFloorPlan one{1, want, [&](int64_t q) { return shape.plan.conv(q) + kSessionGraphs; }};
+         p.why = core::kv_pool_context_refusal("", one, budget);
+diff --git a/src/models/museglimmer/model.hpp b/src/models/museglimmer/model.hpp
+index 3d7c89a29..2fc8f86ed 100644
+--- a/src/models/museglimmer/model.hpp
++++ b/src/models/museglimmer/model.hpp
+@@ -154,7 +154,7 @@ private:
+ 
+ /// [vision] The device bytes a request's pictures take beyond the prompt path's buffers they borrow (0 without --vision or
+ /// with a pack without the tower).
+-uint64_t vision_room(const Pack& pack, bool vision);
++uint64_t vision_room(const Pack& pack, bool vision, bool drafter);
+ 
+ /// A session over `model`; null with `err` set.
+ std::unique_ptr<model::ModelSession> make_session(MuseGlimmerModel& model, std::string& err);
+@@ -164,7 +164,7 @@ constexpr uint64_t kSessionOwn = 16ull << 20;
+ /// The device bytes a running slot's window graphs take, counted in the pool beside its pages.
+ constexpr uint64_t kSessionGraphs = 48ull << 20;
+ /// The device bytes every session shares once on the card: the forward's scratch and the prompt path's.
+-uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int sessions);
++uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int sessions, bool drafter);
+ /// A window layer's ring: the window and a chunk, rounded up to whole tiles of the prompt attention's keys (32 and 48), so
+ /// a tile's cells never wrap.
+ inline int64_t ring_cells(const Geometry& g) { return ((int64_t) g.window + kChunk + 95) / 96 * 96; }
+@@ -175,7 +175,7 @@ void pool_cells(const Geometry& g, KvType kv, std::vector<uint64_t>& full, std::
+                 int l0 = 0, int l1 = -1);
+ /// The device bytes the start's attach allocates for `sessions` slots beside the pool: the forward's scratch and the
+ /// prompt path's buffers the first session makes, and every session's own buffers.
+-uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions);
++uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions, bool drafter);
+ /// A session's fixed region of the pool, mapped while it holds a conversation: its logits and the head's padded rows, then
+ /// with the drafter (`drafter`) its rings (pool_draft_rings).
+ uint64_t pool_fixed_bytes(const Geometry& g, bool drafter);
+@@ -187,7 +187,7 @@ core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, int64_t context,
+                                   int l0 = 0, int l1 = -1, bool main = true);
+ /// [split] A later card's device bytes beside its layers and pool: its forward scratch (no head) and its prompt path's
+ /// buffers (session.cpp).
+-uint64_t later_card_bytes(const Geometry& g, int sessions);
++uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter);
+ /// The drafter's weights on the main card when it runs: its BF16 vectors as fp32, the rest as stored (model.cpp).
+ uint64_t drafter_card_bytes(const Pack& pack);
+ /// The split-K workspace of the decode window's products (floats of partial sums, tickets).
+diff --git a/src/models/museglimmer/prompt.cpp b/src/models/museglimmer/prompt.cpp
+index b96044447..50e56ce2b 100644
+--- a/src/models/museglimmer/prompt.cpp
++++ b/src/models/museglimmer/prompt.cpp
+@@ -35,23 +35,27 @@ struct PromptPath::Carve {
+     }
+ };
+ 
+-void PromptPath::layout(Carve& c, const Geometry& g) {
++void PromptPath::layout(Carve& c, const Geometry& g, bool drafter) {
+     const size_t C = kChunk, E = (size_t) g.n_embd, qd = (size_t) g.n_head * g.hd, kd = (size_t) g.n_kv * g.hd, F = (size_t) g.n_ff;
++    const bool use_draft = drafter && g.draft.layers > 0;
+     io_ = c.take<int32_t>(2 * C);
+     x_ = c.take<float>(C * E), tmp_ = c.take<float>(C * E), mlp_ = c.take<float>(C * E);
+     qg_ = c.take<float>(C * (2 * qd + 2 * kd)), qp_ = c.take<float>(C * qd), att_ = c.take<float>(C * qd);
+     a4_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) std::max(E, qd))), a4d_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) F));
+     gs_ = c.take<float>(C), gsd_ = c.take<float>(C);
+-    wb_ = c.take<uint16_t>(g.draft.layers > 0 ? E * E : 0);   // the drafter's matrices (its fc blocks [E][E] the largest)
+-    blas_ws_ = c.take<uint8_t>(kBlasWorkspace);
+-    zero_ = c.take<float>(1);
+-    if (g.draft.layers > 0) dacc_ = c.take<float>(C * E), dact_ = c.take<uint16_t>(C * E), cpos_ = c.take<int32_t>(C * 3);
++    wb_ = nullptr, blas_ws_ = nullptr, zero_ = nullptr, dacc_ = nullptr, dact_ = nullptr, cpos_ = nullptr;
++    if (use_draft) {
++        wb_ = c.take<uint16_t>(E * E);   // the drafter's matrices (its fc blocks [E][E] the largest)
++        blas_ws_ = c.take<uint8_t>(kBlasWorkspace);
++        zero_ = c.take<float>(1);
++        dacc_ = c.take<float>(C * E), dact_ = c.take<uint16_t>(C * E), cpos_ = c.take<int32_t>(C * 3);
++    }
+ }
+ 
+-uint64_t PromptPath::bytes(const Geometry& g) {
++uint64_t PromptPath::bytes(const Geometry& g, bool drafter) {
+     PromptPath p;
+     Carve c;
+-    p.layout(c, g);
++    p.layout(c, g, drafter);
+     return c.at;
+ }
+ 
+@@ -70,8 +74,9 @@ PromptPath::~PromptPath() {
+ 
+ bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
+     m_ = &m;
++    const bool use_draft = m.has_drafter();
+     if (cudaMallocHost((void**) &io_h_, 2 * (size_t) kChunk * 4) != cudaSuccess ||
+-        (m.geo().draft.layers > 0 && cudaMallocHost((void**) &cpos_h_, 3 * (size_t) kChunk * 4) != cudaSuccess) ||
++        (use_draft && cudaMallocHost((void**) &cpos_h_, 3 * (size_t) kChunk * 4) != cudaSuccess) ||
+         cudaEventCreateWithFlags(&staged_, cudaEventDisableTiming) != cudaSuccess ||
+         cudaEventCreateWithFlags(&pace_[0], cudaEventDisableTiming) != cudaSuccess ||
+         cudaEventCreateWithFlags(&pace_[1], cudaEventDisableTiming) != cudaSuccess) {
+@@ -86,18 +91,18 @@ bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
+         err = "cannot create the prompt path's stream";
+         return false;
+     }
+-    cublasHandle_t h = nullptr;
+-    if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) {
+-        err = "cannot open cuBLAS for the prompt path";
+-        return false;
+-    }
+-    blas_ = h;
+-    int dev = 0;
+-    cudaGetDevice(&dev);
+-    if (m.cut().split() && dev != m.device()) {   // [split] a later card: its products take the main card's algorithms
+-        main_bits_ = std::make_unique<MainCardBlas>();
+-        if (!main_bits_->init(m.device(), err)) return false;
+-        if (m.has_drafter()) {
++    if (use_draft) {
++        cublasHandle_t h = nullptr;
++        if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) {
++            err = "cannot open cuBLAS for the prompt path";
++            return false;
++        }
++        blas_ = h;
++        int dev = 0;
++        cudaGetDevice(&dev);
++        if (m.cut().split() && dev != m.device()) {   // [split] a later card: its products take the main card's algorithms
++            main_bits_ = std::make_unique<MainCardBlas>();
++            if (!main_bits_->init(m.device(), err)) return false;
+             bool ok = cudaEventCreateWithFlags(&tap_sent_, cudaEventDisableTiming) == cudaSuccess;
+             const core::OnDevice on(m.device());
+             ok = ok && cudaEventCreateWithFlags(&tap_used_, cudaEventDisableTiming) == cudaSuccess;
+@@ -107,9 +112,9 @@ bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
+                 return false;
+             }
+         }
++        cublasSetMathMode(h, CUBLAS_DEFAULT_MATH);
++        cublasSetPointerMode(h, CUBLAS_POINTER_MODE_DEVICE);   // the matrices' tensor scales are on the device
+     }
+-    cublasSetMathMode(h, CUBLAS_DEFAULT_MATH);
+-    cublasSetPointerMode(h, CUBLAS_POINTER_MODE_DEVICE);   // the matrices' tensor scales are on the device
+     return unpark(err);
+ }
+ 
+@@ -122,8 +127,9 @@ void PromptPath::park() {
+ 
+ bool PromptPath::unpark(std::string& err) {
+     if (base_) return true;
++    const bool use_draft = m_->has_drafter();
+     Carve c;
+-    layout(c, m_->geo());
++    layout(c, m_->geo(), use_draft);
+     if (cudaMalloc(&base_, c.at) != cudaSuccess) {
+         cudaGetLastError();
+         base_ = nullptr;
+@@ -131,8 +137,8 @@ bool PromptPath::unpark(std::string& err) {
+         return false;
+     }
+     c = Carve{static_cast<uint8_t*>(base_)};
+-    layout(c, m_->geo());
+-    cudaMemset(zero_, 0, sizeof(float));
++    layout(c, m_->geo(), use_draft);
++    if (zero_) cudaMemset(zero_, 0, sizeof(float));
+     return true;
+ }
+ 
+diff --git a/src/models/museglimmer/prompt.hpp b/src/models/museglimmer/prompt.hpp
+index 6521b34ed..65d56f77e 100644
+--- a/src/models/museglimmer/prompt.hpp
++++ b/src/models/museglimmer/prompt.hpp
+@@ -29,8 +29,8 @@ class PromptPath {
+ public:
+     ~PromptPath();
+     bool init(const MuseGlimmerModel& m, std::string& err);
+-    /// The device bytes init takes for a model of geometry `g`.
+-    static uint64_t bytes(const Geometry& g);
++    /// The device bytes init takes for a model of geometry `g` (with `drafter` when the drafter runs).
++    static uint64_t bytes(const Geometry& g, bool drafter);
+     /// One chunk: `rows` (at most kChunk) tokens at positions pos0.. through every layer, their keys and values written to
+     /// `caches` ([layer]); no head. Queued on `st`; `tokens` are host memory, staged before the call returns. `paced`: decode
+     /// windows run beside it (PrefillRequest::beside): its layers go out a slice at a time against the step budget
+@@ -68,7 +68,7 @@ public:
+ 
+ private:
+     struct Carve;
+-    void layout(Carve& c, const Geometry& g);
++    void layout(Carve& c, const Geometry& g, bool drafter);
+     /// [drafter] y [rows][ld] = act (bf16 [rows][w.K]) times w (NVFP4, its values written out as bf16), on the BF16 tensor
+     /// cores.
+     void product(const Mat& w, float* y, int64_t ld, const void* act, int rows, cudaStream_t st);
+diff --git a/src/models/museglimmer/session.cpp b/src/models/museglimmer/session.cpp
+index af6752ac2..e718f8cfa 100644
+--- a/src/models/museglimmer/session.cpp
++++ b/src/models/museglimmer/session.cpp
+@@ -16,7 +16,7 @@ namespace {
+ // Shared::init allocates and what attach_bytes counts. `blog`: the batch windows' logits; `head`: the head's rows (a split's
+ // later card runs no head).
+ template <class A>
+-void lay_shared(Shared& s, const Geometry& g, int64_t R, bool blog, A&& a, bool head = true) {
++void lay_shared(Shared& s, const Geometry& g, int64_t R, bool blog, A&& a, bool head = true, bool drafter = false) {
+     const int64_t E = g.n_embd, qd = (int64_t) g.n_head * g.hd, QG = 2 * qd + 2 * (int64_t) g.n_kv * g.hd;
+     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
+     s.x = f(R * E), s.tmp = f(R * E), s.mlp = f(R * E), s.xn = f(R * E);
+@@ -28,7 +28,7 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, bool blog, A&& a, bool
+     s.blog = blog ? f(R * g.n_vocab) : nullptr;
+     s.io = (int32_t*) a(2 * R * 4);
+     s.tree = (int32_t*) a((size_t) kRows * (kTreeSlots + 1) * 4);
+-    if (head && g.draft.layers > 0) lay_draft(s.draft, g, R, a);   // (the drafter runs on the main card)
++    if (head && drafter && g.draft.layers > 0) lay_draft(s.draft, g, R, a);   // (the drafter runs on the main card)
+     window_workspace(g, s.ws.partial_floats, s.ws.tickets_n);
+     const int64_t groups = (R + wg::kRows - 1) / wg::kRows;   // a call's groups each take their own part
+     s.ws.partial_floats *= (size_t) groups;
+@@ -57,8 +57,9 @@ void lay_own(int32_t*& pick, float*& lp, DraftState* ds, const Geometry& g, A&&
+ 
+ }  // namespace
+ 
+-uint64_t attach_bytes(const Pack& pack, int64_t, KvType, int sessions) {
++uint64_t attach_bytes(const Pack& pack, int64_t, KvType, int sessions, bool drafter) {
+     const Geometry& g = pack.geo;
++    const bool use_draft = drafter && g.draft.layers > 0;
+     uint64_t sum = 0;
+     alignas(16) static uint8_t mark[16];
+     const auto count = [&](size_t bytes) -> void* {
+@@ -67,18 +68,18 @@ uint64_t attach_bytes(const Pack& pack, int64_t, KvType, int sessions) {
+     };
+     {
+         Shared s;
+-        lay_shared(s, g, window_rows(sessions), sessions > 1, count);
+-        if (sessions > 1) lay_shared(s, g, kRows, false, count);   // the side scratch
++        lay_shared(s, g, window_rows(sessions), sessions > 1, count, true, use_draft);
++        if (sessions > 1) lay_shared(s, g, kRows, false, count, true, use_draft);   // the side scratch
+     }
+-    sum += core::cuda_malloc_bytes(PromptPath::bytes(g));
++    sum += core::cuda_malloc_bytes(PromptPath::bytes(g, use_draft));
+     int32_t* pick = nullptr;
+     float* lp = nullptr;
+     DraftState ds;
+-    for (int i = 0; i < std::max(sessions, 1); ++i) lay_own(pick, lp, &ds, g, count);
++    for (int i = 0; i < std::max(sessions, 1); ++i) lay_own(pick, lp, use_draft ? &ds : nullptr, g, count);
+     return sum;
+ }
+ 
+-uint64_t later_card_bytes(const Geometry& g, int sessions) {
++uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter) {
+     uint64_t sum = 0;
+     alignas(16) static uint8_t mark[16];
+     const auto count = [&](size_t bytes) -> void* {
+@@ -86,8 +87,8 @@ uint64_t later_card_bytes(const Geometry& g, int sessions) {
+         return mark;
+     };
+     Shared s;
+-    lay_shared(s, g, window_rows(sessions), false, count, false);
+-    return sum + core::cuda_malloc_bytes(PromptPath::bytes(g));
++    lay_shared(s, g, window_rows(sessions), false, count, false, false);
++    return sum + core::cuda_malloc_bytes(PromptPath::bytes(g, drafter && g.draft.layers > 0));
+ }
+ 
+ bool Shared::init(const MuseGlimmerModel& m, int rows, bool main, std::string& err, bool head) {
+@@ -102,7 +103,7 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, bool main, std::string& e
+         bufs.push_back(p);
+         return p;
+     };
+-    lay_shared(*this, m.geo(), R, main && m.sessions() > 1, a, head);
++    lay_shared(*this, m.geo(), R, main && m.sessions() > 1, a, head, m.has_drafter());
+     if (ok && ws.tickets_n && cudaMemset(ws.tickets, 0, ws.tickets_n * 4) != cudaSuccess) ok = false;
+     if (ok && m.has_drafter() && cudaEventCreateWithFlags(&draft_done, cudaEventDisableTiming) != cudaSuccess) ok = false;
+     if (!ok) {
+diff --git a/src/models/museglimmer/split.cpp b/src/models/museglimmer/split.cpp
+index 218699202..ef7ab84ea 100644
+--- a/src/models/museglimmer/split.cpp
++++ b/src/models/museglimmer/split.cpp
+@@ -70,15 +70,15 @@ uint64_t main_fixed_bytes(const Pack& pack, int64_t context, KvType kv, int sess
+         if (const TensorRef* r = pack.find(t)) n += r->bytes;
+     if (draft) n += drafter_card_bytes(pack);
+     n += (uint64_t) g.n_embd * 4;   // the final norm's factors
+-    const uint64_t all = attach_bytes(pack, context, kv, sessions), later = later_card_bytes(g, sessions);
++    const uint64_t all = attach_bytes(pack, context, kv, sessions, draft), later = later_card_bytes(g, sessions, draft);
+     n += all > later ? all - later : 0;
+     n += (uint64_t) std::max(sessions, 1) * (kSessionOwn + pool_fixed_bytes(g, draft));
+-    return n + vision_room(pack, vision);
++    return n + vision_room(pack, vision, draft);
+ }
+ 
+ // What every card holds whatever its layers: its scratch, prompt path, rotary tables, cuBLAS and each slot's graphs.
+-uint64_t card_fixed_bytes(const Geometry& g, int64_t context, int sessions) {
+-    return later_card_bytes(g, sessions) + (uint64_t) (rope_lo_floats(g.hd) + rope_hi_floats(g.hd, context)) * 4 + kCardSlack +
++uint64_t card_fixed_bytes(const Geometry& g, int64_t context, int sessions, bool draft) {
++    return later_card_bytes(g, sessions, draft) + (uint64_t) (rope_lo_floats(g.hd) + rope_hi_floats(g.hd, context)) * 4 + kCardSlack +
+            (uint64_t) std::max(sessions, 1) * kSessionGraphs;
+ }
+ 
+@@ -90,8 +90,9 @@ uint64_t main_reserve(const model::LoadRequest& req) {
+ 
+ model::SplitSpec MuseGlimmerModel::split_spec(const model::GpuCards& c) const {
+     const int n = std::max(flags_.sessions, 1);
+-    return split_spec_of(pack_, split_want_, kv_, c, main_fixed_bytes(pack_, split_want_, kv_, n, flags_.vision, flags_.draft && pack_.geo.draft.layers > 0),
+-                         card_fixed_bytes(pack_.geo, split_want_, n), main_reserve(flags_));
++    const bool draft = flags_.draft && pack_.geo.draft.layers > 0;
++    return split_spec_of(pack_, split_want_, kv_, c, main_fixed_bytes(pack_, split_want_, kv_, n, flags_.vision, draft),
++                         card_fixed_bytes(pack_.geo, split_want_, n, draft), main_reserve(flags_));
+ }
+ 
+ bool MuseGlimmerModel::split_place(const model::SplitCut& cut, const std::vector<int>& devices, std::string&) {
+@@ -137,10 +138,10 @@ model::Result MuseGlimmerModel::split_fit(int64_t want, uint64_t vision_extra) {
+         // on one device (--diag-gpu-same) every card's part comes out of the same free memory
+         uint64_t taken = 0;
+         for (int k = 0; k < c; ++k)
+-            if (device_of(k) == device_of(c)) taken += floor_shapes_[(size_t) k].plan.conv(want) + (k == 0 ? shared_bytes(g, want, kv_, n_sess) : later_card_bytes(g, n_sess));
++            if (device_of(k) == device_of(c)) taken += floor_shapes_[(size_t) k].plan.conv(want) + (k == 0 ? shared_bytes(g, want, kv_, n_sess, has_drafter()) : later_card_bytes(g, n_sess, has_drafter()));
+         core::KvFloorShape shape = kv_floor_shape(pack_, kv_, want, n_sess, has_drafter(), gran, cut_.begin(c), cut_.end(c), c == 0);
+         shape.label = "CUDA" + std::to_string(device_of(c));
+-        const uint64_t own = c == 0 ? shared_bytes(g, want, kv_, n_sess) + kSessionOwn : later_card_bytes(g, n_sess) + kCardSlack;
++        const uint64_t own = c == 0 ? shared_bytes(g, want, kv_, n_sess, has_drafter()) + kSessionOwn : later_card_bytes(g, n_sess, has_drafter()) + kCardSlack;
+         const uint64_t need = own + spare + shape.plan.conv(want) + taken;
+         if (need > free_b) {
+             const std::string& label = flags_.gpus.cards[(size_t) c].label;
+@@ -171,8 +172,9 @@ void plan_split_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t wa
+     model::GpuCards cards = ask.req.gpus;
+     for (size_t i = 0; i < cards.cards.size() && i < ask.cards.size(); ++i) cards.cards[i].free = ask.cards[i].free;
+     const uint64_t reserve = main_reserve(ask.req);
+-    const model::SplitSpec spec = split_spec_of(pack, want, kv, cards, main_fixed_bytes(pack, want, kv, n, ask.req.vision, ask.req.draft && g.draft.layers > 0),
+-                                                card_fixed_bytes(g, want, n), reserve);
++    const bool draft = ask.req.draft && g.draft.layers > 0;
++    const model::SplitSpec spec = split_spec_of(pack, want, kv, cards, main_fixed_bytes(pack, want, kv, n, ask.req.vision, draft),
++                                                card_fixed_bytes(g, want, n, draft), reserve);
+     model::SplitKv sk;
+     for (int l = 0; l < g.n_layers; ++l) {
+         const bool ring = g.swa[(size_t) l];
+@@ -190,8 +192,8 @@ void plan_split_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t wa
+     model::plan_split(cards, ask.cards, spec, sk, p);
+     for (size_t i = 0; i < p.cards.size(); ++i) {
+         model::CardMemory& m = p.cards[i];
+-        m.reserve = (i == 0 ? reserve + vision_room(pack, ask.req.vision) : 0) + kSplitMargin;
+-        const uint64_t ws = i == 0 ? shared_bytes(g, want, kv, n) : later_card_bytes(g, n);
++        m.reserve = (i == 0 ? reserve + vision_room(pack, ask.req.vision, draft) : 0) + kSplitMargin;
++        const uint64_t ws = i == 0 ? shared_bytes(g, want, kv, n, draft) : later_card_bytes(g, n, draft);
+         m.workspace = std::min(ws, m.weights);
+         m.weights -= m.workspace;
+     }
+diff --git a/tests/models/museglimmer/forward_test.cpp b/tests/models/museglimmer/forward_test.cpp
+index f81f139b2..a77594a2f 100644
+--- a/tests/models/museglimmer/forward_test.cpp
++++ b/tests/models/museglimmer/forward_test.cpp
+@@ -3,6 +3,8 @@
+ // two calls cut inside a chunk. Needs a Muse Glimmer pack (argument or BASALT_MUSEGLIMMER_PACK) and a GPU; exits 77
+ // without either. Cases follow PierpaoloPernici's community port.
+ #include "models/museglimmer/adapter.hpp"
++#include "models/museglimmer/model.hpp"
++#include "models/museglimmer/prompt.hpp"
+ 
+ #include "basalt/core/model_file.hpp"
+ 
+@@ -16,6 +18,7 @@
+ #include <vector>
+ 
+ using namespace basalt;
++namespace mg = basalt::models::museglimmer;
+ 
+ namespace {
+ 
+@@ -35,7 +38,32 @@ int main(int argc, char** argv) {
+         std::printf("skip: no Muse Glimmer pack (argument or BASALT_MUSEGLIMMER_PACK) or no GPU\n");
+         return 77;
+     }
+-    const std::unique_ptr<model::ModelAdapter> a = models::museglimmer::make_adapter();
++    // Counting the shared workspace queries the device's window GEMM occupancy.
++    {
++        mg::Pack synthetic;
++        mg::Geometry& g = synthetic.geo;
++        g.n_layers = 52, g.n_embd = 6656, g.n_vocab = 202048, g.n_ff = 19968;
++        g.n_head = 32, g.n_kv = 2, g.hd = 256, g.window = 2048;
++        g.draft.layers = 5, g.draft.block = 16, g.draft.n_head = 32, g.draft.n_kv = 2, g.draft.hd = 256;
++        g.draft.n_ff = 19968, g.draft.window = 2048, g.draft.conv_group = 64, g.draft.rank = 64, g.draft.top_k = 16;
++        const uint64_t pp_off = mg::PromptPath::bytes(g, false);
++        const uint64_t pp_on = mg::PromptPath::bytes(g, true);
++        const uint64_t att_off = mg::attach_bytes(synthetic, 16384, mg::KvType::N4, 1, false);
++        const uint64_t att_on = mg::attach_bytes(synthetic, 16384, mg::KvType::N4, 1, true);
++        const uint64_t lat_off = mg::later_card_bytes(g, 1, false);
++        const uint64_t lat_on = mg::later_card_bytes(g, 1, true);
++        check(pp_off < pp_on && (pp_on - pp_off) > (190ull << 20),
++              "PromptPath::bytes skips drafter and cuBLAS buffers when drafting is off");
++        check(att_off < att_on && (att_on - att_off) > (240ull << 20),
++              "attach_bytes skips drafter scratch and session buffers when drafting is off");
++        check(lat_off < lat_on, "later_card_bytes skips drafter prompt buffers when drafting is off");
++        g.draft.layers = 0;
++        check(mg::PromptPath::bytes(g, false) == mg::PromptPath::bytes(g, true) &&
++                  mg::attach_bytes(synthetic, 16384, mg::KvType::N4, 1, false) ==
++                      mg::attach_bytes(synthetic, 16384, mg::KvType::N4, 1, true),
++              "packs without a drafter match regardless of the drafter flag");
++    }
++    const std::unique_ptr<model::ModelAdapter> a = mg::make_adapter();
+     model::LoadRequest req;
+     req.paths = {pack};
+     req.max_context = 1024;
+-- 
+2.56.1
+

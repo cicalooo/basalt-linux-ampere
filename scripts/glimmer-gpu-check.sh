@@ -6,6 +6,8 @@ run() { echo "== $1"; timeout 300 "./$@" 2>&1 | tail -n 25; echo "-> exit ${PIPE
 run museglimmer_attn_parity
 run museglimmer_glue_parity
 run museglimmer_kv_nvfp4_parity
+run museglimmer_stq_dense_parity
+run museglimmer_stq_prompt_parity
 run fp4_dense_tma_test
 free=$(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits | head -1)
 if [ "$free" -ge 19000 ]; then run museglimmer_forward_test "$PACK"; else echo "== forward test skipped: ${free} MiB free, needs about 19000 (stop the LLM and ComfyUI)"; fi
