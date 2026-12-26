@@ -6,7 +6,7 @@
       "alias": "qwen4-parasyte",
       "gpu": "0",
       "kv": "int8",
-      "max-context": 65536,
+      "max-context": 131072,
       "max-running": 2,
       "vision": "dynamic",
       "video-max-tokens": 12288
@@ -14,7 +14,7 @@
   ],
   "engine": {
     "expert-cache": "auto",
-    "vram-reserve-mib": 700,
+    "vram-reserve-mib": 1024,
     "ram-reserve-mib": 6144
   },
   "server": {
